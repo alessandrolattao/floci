@@ -417,6 +417,38 @@ class CloudFormationSesConfigurationSetIntegrationTest {
         assertEquals(Map.of("team", "mail", "env", "dev"), tags(setName));
     }
 
+    @Test
+    void conditionalTagsFollowTheirCondition() {
+        String setName = stackName + "-tags";
+        String template = """
+                {
+                  "Parameters": {"Tagged": {"Type": "String", "AllowedValues": ["true", "false"]}},
+                  "Conditions": {"IsTagged": {"Fn::Equals": [{"Ref": "Tagged"}, "true"]}},
+                  "Resources": {
+                    "ConfigurationSet": {
+                      "Type": "AWS::SES::ConfigurationSet",
+                      "Properties": {
+                        "Name": "%s",
+                        "Tags": {"Fn::If": ["IsTagged",
+                          [{"Key": "team", "Value": "mail"}, {"Key": "stack", "Value": {"Ref": "AWS::StackName"}}],
+                          {"Ref": "AWS::NoValue"}]}
+                      }
+                    }
+                  }
+                }
+                """.formatted(setName);
+
+        cfn.createStack(request -> request.stackName(stackName).templateBody(template)
+                .parameters(Parameter.builder().parameterKey("Tagged").parameterValue("true").build()));
+        CfnStackWaits.awaitStatus(cfn, stackName, "CREATE_COMPLETE");
+        assertEquals(Map.of("team", "mail", "stack", stackName), tags(setName));
+
+        cfn.updateStack(request -> request.stackName(stackName).templateBody(template)
+                .parameters(Parameter.builder().parameterKey("Tagged").parameterValue("false").build()));
+        CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_COMPLETE");
+        assertEquals(Map.of(), tags(setName));
+    }
+
     /**
      * The set's tags other than CloudFormation's {@code aws:} system tags, as GetConfigurationSet and
      * ListTagsForResource both return them.
