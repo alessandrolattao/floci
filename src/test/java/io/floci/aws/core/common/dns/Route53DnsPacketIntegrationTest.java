@@ -21,7 +21,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.route53.Route53Client;
 
@@ -35,6 +37,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static io.restassured.RestAssured.given;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -417,6 +420,40 @@ class Route53DnsPacketIntegrationTest {
         for (int field : List.of(2, 4, -1, -2)) {
             assertHeader(query(malformed(DnsTestQuery.query(name, type, 0x1234), field)), 5, false, 0, 0);
         }
+    }
+
+    /**
+     * The zones and records AWS was measured with, a public zone named like an endpoint domain, which changed no
+     * address answer under it: as the suffix itself, as Floci's S3 and DSQL endpoint domains, and as the measured S3
+     * zone under the {@code amazonaws.com} suffix that AWS endpoint spoofing adds.
+     */
+    @ParameterizedTest
+    @MethodSource("endpointDomainZoneCases")
+    void aPublicZoneNamedLikeAnEndpointDomainChangesNoAddressAnswer(String zone, String name, int type)
+            throws Exception {
+        String id = createZone(zone);
+        change(id, "CREATE", record(zone, "A", 60, "192.0.2.10"));
+        change(id, "CREATE", record(zone, "AAAA", 60, "2001:db8::10"));
+        change(id, "CREATE", record(zone, "TXT", 60, "\"floci-measure-20261129\""));
+        change(id, "CREATE", record(zone, "MX", 60, "10 mail.example.com"));
+        change(id, "CREATE", record("plain." + zone, "A", 60, "192.0.2.11"));
+
+        byte[] response = query(DnsTestQuery.query(name, type, 0x1234));
+        assertPrivateHeader(response, 0, type == 1 ? 1 : 0);
+        if (type == 1) {
+            assertRuntimeAddress(response, "127.0.0.1");
+        }
+    }
+
+    static Stream<Arguments> endpointDomainZoneCases() {
+        Map<String, String> serviceNames = Map.of(
+                "localhost.floci.io", "o4ee7kqkynhcvilbissg244hny.dsql.us-east-1.localhost.floci.io",
+                "s3.localhost.floci.io", "floci-measure-any-bucket.s3.localhost.floci.io",
+                "dsql.us-east-1.localhost.floci.io", "o4ee7kqkynhcvilbissg244hny.dsql.us-east-1.localhost.floci.io",
+                "s3.eu-west-1.amazonaws.com", "floci-measure-any-bucket.s3.eu-west-1.amazonaws.com");
+        return serviceNames.entrySet().stream().sorted(Map.Entry.comparingByKey()).flatMap(zone -> Stream.of(
+                        zone.getKey(), "plain." + zone.getKey(), "nothing-here." + zone.getKey(), zone.getValue())
+                .flatMap(name -> Stream.of(1, 28).map(type -> Arguments.of(zone.getKey(), name, type))));
     }
 
     @Test

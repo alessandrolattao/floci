@@ -40,7 +40,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * A public hosted zone named like Floci's own suffix, as a CDK app whose local stage domain is
  * {@code localhost.floci.io} creates, leaves the names Floci serves under it resolvable from a
  * container, the suffix itself included, which is the host of the {@code AWS_ENDPOINT_URL} every
- * container Floci launches calls it on, while the records the zone holds still answer.
+ * container Floci launches calls it on. An address record the zone holds there answers as Floci too,
+ * as AWS answers its own endpoint names whatever public zone an account names like them.
  */
 @QuarkusTest
 class EmulatorSuffixPublicZoneDockerIntegrationTest {
@@ -106,10 +107,9 @@ class EmulatorSuffixPublicZoneDockerIntegrationTest {
         int port = socket.localAddress().port();
 
         for (String name : List.of(endpointHost, dsqlEndpoint, "uploads.s3." + SUFFIX,
-                "sts." + REGION + "." + SUFFIX)) {
+                "sts." + REGION + "." + SUFFIX, plain)) {
             assertAddress(DnsTestQuery.queryGuest(docker, guest, name, address, port), address, name);
         }
-        assertAddress(DnsTestQuery.queryGuest(docker, guest, plain, address, port), "192.0.2.10", plain);
     }
 
     private void createRecord(Route53Client route53, String zone, String name, RRType type, String value) {

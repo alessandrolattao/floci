@@ -14,7 +14,6 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -481,48 +480,51 @@ class EmbeddedDnsServerTest {
     }
 
     @Test
-    void planQuery_keepsTheNxDomainOfAZoneNotNamedLikeASuffix() {
-        for (String zone : List.of("dns.localhost.floci.io", "floci.io")) {
-            DnsAnswer missing = fromZone(zone, DnsAnswer.nxDomain());
-            EmbeddedDnsServer dns = new EmbeddedDnsServer(List.of("localhost.floci.io"),
-                    List.of(publicZone((name, type) -> missing)));
-
-            for (int type : List.of(1, 28)) {
-                assertEquals(missing, dns.planQuery("missing.dns.localhost.floci.io", CLIENT, MY_IP, type)
-                        .answer().orElseThrow(), zone);
+    void planQuery_answersAddressesUnderASuffixAsTheEmulatorWhateverAPublicZoneHoldsThere() {
+        DnsAnswer apexText = DnsAnswer.typedRecords(List.of(new DnsRecord.Txt("\"v=spf1 -all\"")), 300);
+        for (String zone : List.of("localhost.floci.io", "dsql.us-east-1.localhost.floci.io", "floci.io")) {
+            DnsAnswer address = fromZone(zone, answer("192.0.2.10"));
+            DnsAnswer ipv6 = fromZone(zone, DnsAnswer.typedRecords(
+                    List.of(new DnsRecord.Address(28, "2001:db8::10")), 60));
+            DnsAnswer text = fromZone(zone, apexText);
+            for (DnsAnswer held : List.of(address, ipv6, fromZone(zone, DnsAnswer.noData()),
+                    fromZone(zone, DnsAnswer.nxDomain()), DnsAnswer.refused())) {
+                EmbeddedDnsServer dns = new EmbeddedDnsServer(List.of("localhost.floci.io"),
+                        List.of(publicZone((name, type) -> type == 16 ? text : held)));
+                for (String name : List.of("localhost.floci.io", "LocalHost.Floci.IO", "plain.localhost.floci.io",
+                        "uploads.s3.localhost.floci.io", "o4ee7kqkynhcvilbissg244hny.dsql.us-east-1.localhost.floci.io")) {
+                    String what = zone + " " + name + " " + held;
+                    assertEquals(List.of(MY_IP),
+                            dns.planQuery(name, CLIENT, MY_IP, 1).answer().orElseThrow().addresses(), what);
+                    assertEquals(DnsAnswer.noData(), dns.planQuery(name, CLIENT, MY_IP, 28).answer().orElseThrow(), what);
+                    assertEquals(text, dns.planQuery(name, CLIENT, MY_IP, 16).answer().orElseThrow(), what);
+                    assertEquals(held, dns.planQuery(name, CLIENT, MY_IP, 1, false).answer().orElseThrow(), what);
+                }
+                assertEquals(held, dns.planQuery("plain.example.test", CLIENT, MY_IP, 1).answer().orElseThrow(), zone);
             }
         }
     }
 
     @Test
-    void planQuery_answersFlocisOwnHostnameWhenItsPublicZoneHoldsNoAddressThere() {
-        DnsAnswer zoneNoData = fromZone("localhost.floci.io", DnsAnswer.noData());
-        DnsAnswer apexText = DnsAnswer.typedRecords(List.of(new DnsRecord.Txt("\"v=spf1 -all\"")), 300);
-        DnsRecordSource zone = publicZone((name, type) -> switch (name.toLowerCase(Locale.ROOT)) {
-            case "localhost.floci.io" -> type == 16 ? apexText : zoneNoData;
-            case "plain.localhost.floci.io" -> type == 1 ? answer("192.0.2.10") : zoneNoData;
-            case "empty.localhost.floci.io" -> zoneNoData;
-            default -> DnsAnswer.nxDomain();
-        });
-        EmbeddedDnsServer dns = new EmbeddedDnsServer(List.of("localhost.floci.io"), List.of(zone));
+    void planQuery_keepsAnAnswerUnderASuffixThatNoPublicZoneGives() {
+        String endpoint = "db1.abcdefghijkl.us-east-1.rds.amazonaws.com";
+        DnsAnswer served = answer("10.0.0.9");
+        DnsRecordSource rds = new DnsRecordSource() {
+            @Override
+            public Optional<DnsAnswer> resolveAuthoritative(String name, int type) {
+                return endpoint.equals(name) && type == 1 ? Optional.of(served) : Optional.empty();
+            }
 
-        for (String name : List.of("localhost.floci.io", "LocalHost.Floci.IO")) {
-            assertEquals(List.of(MY_IP), dns.planQuery(name, CLIENT, MY_IP, 1).answer().orElseThrow().addresses());
-        }
-        assertEquals(DnsAnswer.noData(), dns.planQuery("localhost.floci.io", CLIENT, MY_IP, 28).answer().orElseThrow());
-        assertEquals(apexText, dns.planQuery("localhost.floci.io", CLIENT, MY_IP, 16).answer().orElseThrow());
-        assertEquals(zoneNoData, dns.planQuery("localhost.floci.io", CLIENT, MY_IP, 1, false).answer().orElseThrow());
-        assertEquals(List.of("192.0.2.10"),
-                dns.planQuery("plain.localhost.floci.io", CLIENT, MY_IP, 1).answer().orElseThrow().addresses());
-        for (String name : List.of("plain.localhost.floci.io", "empty.localhost.floci.io")) {
-            assertEquals(zoneNoData, dns.planQuery(name, CLIENT, MY_IP, 28).answer().orElseThrow());
-        }
-        assertEquals(zoneNoData, dns.planQuery("empty.localhost.floci.io", CLIENT, MY_IP, 1).answer().orElseThrow());
+            @Override
+            public Optional<DnsAnswer> resolveIpv4(String name) {
+                return Optional.empty();
+            }
+        };
+        EmbeddedDnsServer dns = new EmbeddedDnsServer(List.of("amazonaws.com"), List.of(rds));
 
-        EmbeddedDnsServer addressed = new EmbeddedDnsServer(List.of("localhost.floci.io"),
-                List.of(publicZone((name, type) -> answer("192.0.2.20"))));
-        assertEquals(List.of("192.0.2.20"),
-                addressed.planQuery("localhost.floci.io", CLIENT, MY_IP, 1).answer().orElseThrow().addresses());
+        assertEquals(served, dns.planQuery(endpoint, CLIENT, MY_IP, 1).answer().orElseThrow());
+        assertEquals(List.of(MY_IP),
+                dns.planQuery("sts.us-east-1.amazonaws.com", CLIENT, MY_IP, 1).answer().orElseThrow().addresses());
     }
 
     @Test
