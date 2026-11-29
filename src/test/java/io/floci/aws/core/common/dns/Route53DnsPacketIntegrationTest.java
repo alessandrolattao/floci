@@ -263,7 +263,7 @@ class Route53DnsPacketIntegrationTest {
     @CsvSource({"A,1,192.0.2.7,192.0.2.8", "AAAA,28,2001:db8::7,2001:db8::8"})
     void sdkAddressChangesAndDeletesReachAuthoritativeDns(
             String recordType, int type, String first, String second) throws Exception {
-        String name = uniqueName() + ".amazonaws.com";
+        String name = uniqueName() + ".example";
         String id = createZone(name);
         String endpoint = "address." + name;
         try (Route53Client client = AwsTestClients.create(Route53Client.builder(), "test", Region.US_EAST_1)) {
