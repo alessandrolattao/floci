@@ -509,17 +509,8 @@ class EmbeddedDnsServerTest {
     void planQuery_keepsAnAnswerUnderASuffixThatNoPublicZoneGives() {
         String endpoint = "db1.abcdefghijkl.us-east-1.rds.amazonaws.com";
         DnsAnswer served = answer("10.0.0.9");
-        DnsRecordSource rds = new DnsRecordSource() {
-            @Override
-            public Optional<DnsAnswer> resolveAuthoritative(String name, int type) {
-                return endpoint.equals(name) && type == 1 ? Optional.of(served) : Optional.empty();
-            }
-
-            @Override
-            public Optional<DnsAnswer> resolveIpv4(String name) {
-                return Optional.empty();
-            }
-        };
+        DnsRecordSource rds = authoritative((name, type) ->
+                endpoint.equals(name) && type == 1 ? Optional.of(served) : Optional.empty());
         EmbeddedDnsServer dns = new EmbeddedDnsServer(List.of("amazonaws.com"), List.of(rds));
 
         assertEquals(served, dns.planQuery(endpoint, CLIENT, MY_IP, 1).answer().orElseThrow());
@@ -554,10 +545,15 @@ class EmbeddedDnsServerTest {
 
     /** A public zone that answers every authoritative query with what {@code answer} gives for its name and type. */
     private static DnsRecordSource publicZone(BiFunction<String, Integer, DnsAnswer> answer) {
+        return authoritative((name, type) -> Optional.of(answer.apply(name, type)));
+    }
+
+    /** A source whose authoritative lookups answer with what {@code answer} gives for a name and type. */
+    private static DnsRecordSource authoritative(BiFunction<String, Integer, Optional<DnsAnswer>> answer) {
         return new DnsRecordSource() {
             @Override
             public Optional<DnsAnswer> resolveAuthoritative(String name, int type) {
-                return Optional.of(answer.apply(name, type));
+                return answer.apply(name, type);
             }
 
             @Override
