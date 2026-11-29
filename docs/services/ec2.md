@@ -287,7 +287,7 @@ Notes and limitations:
 
 ## UserData
 
-`UserData` must be base64-encoded in the request (matching the AWS wire format). Floci decodes it, copies the script into `/var/lib/user-data.sh` inside the container, and executes the script directly after SSH key injection so the script shebang selects the interpreter. Output is captured and logged.
+`UserData` must be base64-encoded in the request (matching the AWS wire format). Floci decodes it, copies the script into `/var/lib/user-data.sh` inside the container, and executes the script directly after SSH key injection so the script shebang selects the interpreter. Its stdout and stderr are appended to `/var/log/cloud-init-output.log` in the guest, as cloud-init does, while Floci keeps the last 2048 bytes for its own log line. If the guest cannot create that file (no `tee`, or `/var/log` is not writable), the script still runs and its output stays in Floci's log.
 
 EC2 containers receive `AWS_EC2_METADATA_SERVICE_ENDPOINT` for IMDS and `AWS_ENDPOINT_URL` for AWS service API calls back to Floci.
 
@@ -388,6 +388,23 @@ When an EKS cluster is running, its synthesized node instance is registered and 
 - **Changes stored through EC2**: An action such as `ModifyInstanceAttribute` stores EC2's copy of the node. The copy keeps what the action changed, while the node's address, subnet and interfaces follow its cluster, which may replace the node. Deleting the cluster ends the node as terminating it would: the copy is dropped, and volumes attached to the node are detached, or deleted when their `DeleteOnTermination` is set.
 - **Operations**: Supports volume attachments (`AttachVolume`, `DetachVolume`), instance attribute inspection and modification, and resource tagging (`CreateTags`, `DeleteTags`, `DescribeTags`), its network interface's tags included.
 - **Lifecycle protection**: Lifecycle actions that would mutate or delete the node through EC2 (`TerminateInstances`, `StopInstances`, `StartInstances`, `RebootInstances`), `ModifyInstanceMetadataOptions`, which the node's IMDS would not see, and `ModifyNetworkInterfaceAttribute`, `AssignIpv6Addresses` and `UnassignIpv6Addresses` on its network interface are rejected with `OperationNotPermitted` (HTTP 400) as a Floci emulation limitation because the instance directly represents the underlying k3s cluster container. In real AWS, cluster node instances in an Auto Scaling group can be terminated or stopped and are subsequently replaced by the ASG. In Floci, the node instance lifecycle is managed solely through the EKS cluster lifecycle.
+
+### Managed instances
+
+An instance a service provider runs for the account, such as an [EKS Auto Mode node](eks.md#auto-mode-nodes), is a
+managed instance, as on AWS. Its `operator` says so: `managed` is `true`, `principal` names the service
+(`eks.amazonaws.com`), and `hiddenByDefault` is `true`. Every other instance has an `operator` too, with `managed` and
+`hiddenByDefault` `false` and no principal, as AWS writes it. `RunInstances`, `DescribeInstances` and each `DescribeInstanceStatus` item carry it.
+
+- **Hidden from lists and filters.** A `DescribeInstances` or `DescribeInstanceStatus` call that lists or filters
+  instances leaves it out, unless it sets `IncludeManagedResources` to `true`. A value that isn't a boolean is refused
+  with `InvalidParameterValue`.
+- **Named by ID, it is returned.** A call naming it in `InstanceId` returns it whatever `IncludeManagedResources` says.
+- **Filters.** `operator.managed` (`true` or `false`) and `operator.principal` select by its operator.
+
+Floci doesn't have the account's managed resource visibility setting (`ModifyManagedResourceVisibility`): managed
+instances are always hidden by default. It doesn't refuse `TerminateInstances` on a managed instance either. AWS
+doesn't let the account terminate one, but documents no error code for it.
 
 ## Default Resources
 
