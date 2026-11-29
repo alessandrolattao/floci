@@ -15,11 +15,13 @@ import io.floci.aws.services.ses.model.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -42,6 +44,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class SesCfnProvisionerTest {
+
+    private static final String CONFIGURATION_SET_ARN = "arn:aws:ses:us-east-1:000000000000:configuration-set/delivery";
+    private static final String TAGGED_PROPERTIES = """
+            {"Name": "delivery", "Tags": [{"Key": "team", "Value": "mail"}, {"Key": "env", "Value": "dev"}]}
+            """;
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final SesService ses = mock(SesService.class);
@@ -780,7 +787,18 @@ class SesCfnProvisionerTest {
         "{\"MaxDeliverySeconds\": 299}    | #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [minimum]",
         "{\"MaxDeliverySeconds\": 299.5}  | #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [minimum]",
         "{\"MaxDeliverySeconds\": 50401}  | #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [maximum]",
-        "{\"MaxDeliverySeconds\": \"abc\"}  | #/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String"})
+        "{\"MaxDeliverySeconds\": \"abc\"}  | #/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String",
+        "\"REQUIRE\"                       | #/DeliveryOptions: expected type: JSONObject, found: String",
+        "[\"REQUIRE\"]                     | #/DeliveryOptions: expected type: JSONObject, found: JSONArray",
+        "5                               | #/DeliveryOptions: expected type: JSONObject, found: String",
+        "true                            | #/DeliveryOptions: expected type: JSONObject, found: String",
+        "{\"MaxDeliverySeconds\": true}   | #/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String",
+        "{\"MaxDeliverySeconds\": {\"Seconds\": 300}} | #/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: JSONObject",
+        "{\"MaxDeliverySeconds\": [300]}  | #/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: JSONArray",
+        "{\"TlsPolicy\": {\"Value\": \"REQUIRE\"}} | #/DeliveryOptions/TlsPolicy: expected type: String, found: JSONObject",
+        "{\"TlsPolicy\": [\"REQUIRE\"]}     | #/DeliveryOptions/TlsPolicy: expected type: String, found: JSONArray",
+        "{\"TlsPolicy\": \"REQUIRE\", \"SharedPoolDeliveryMode\": \"x\"} | #: extraneous key [SharedPoolDeliveryMode] is not permitted",
+        "{\"Bogus\": \"x\"}                 | #: extraneous key [Bogus] is not permitted"})
     void deliveryOptionsTheSchemaRefusesFailModelValidationBeforeCreation(String options, String violation)
             throws Exception {
         JsonNode properties = props("{\"Name\": \"delivery\", \"DeliveryOptions\": " + options + "}");
@@ -880,7 +898,7 @@ class SesCfnProvisionerTest {
         provisioner.provision(resource, props("{\"Name\":\"delivery\"}"), deliveryOptionsUpdateContext(null));
 
         verify(ses, never()).setConfigurationSetDeliveryOptions(any(), any(), any());
-        verify(configurationSets, never()).get(any(), any());
+        verify(configurationSets, never()).find(any(), any());
     }
 
     @Test
@@ -902,7 +920,7 @@ class SesCfnProvisionerTest {
     @Test
     void rollbackOfAnUpdateThatAddedDeliveryOptionsClearsThem() throws Exception {
         StackResource resource = configurationSetResource("delivery");
-        when(configurationSets.get("delivery", "us-east-1")).thenReturn(new ConfigurationSet("delivery"));
+        stored(new ConfigurationSet("delivery"));
         provisioner.provision(resource, props("""
                 {"Name": "delivery", "DeliveryOptions": {"TlsPolicy": "REQUIRE"}}
                 """), deliveryOptionsUpdateContext(null));
@@ -945,20 +963,6 @@ class SesCfnProvisionerTest {
                 failure.getMessage());
         assertFalse(provisioner.retainsFailedUpdateState(resource));
         assertFalse(provisioner.completeUpdate(resource).applicable());
-    }
-
-    @Test
-    void unsupportedDeliveryOptionsMemberFailsBeforeCreation() throws Exception {
-        JsonNode properties = props("""
-                {"Name": "delivery", "DeliveryOptions": {"SharedPoolDeliveryMode": "SHARED_POOL"}}
-                """);
-
-        AwsException failure = assertThrows(AwsException.class,
-                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
-
-        assertEquals("ValidationError", failure.getErrorCode());
-        assertEquals("DeliveryOptions has unsupported property SharedPoolDeliveryMode.", failure.getMessage());
-        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
     }
 
     @Test
@@ -1018,17 +1022,65 @@ class SesCfnProvisionerTest {
                 eq("us-east-1"));
     }
 
-    @Test
-    void aReservedTagKeyIsRefusedAsCloudFormationRefusesItBeforeCreation() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"aws:reserved", "AWS:x", "Aws:x"})
+    void aReservedTagKeyIsRefusedAsCloudFormationRefusesItBeforeCreation(String key) throws Exception {
         JsonNode properties = props("""
-                {"Name": "delivery", "Tags": [{"Key": "aws:reserved", "Value": "x"}]}
-                """);
+                {"Name": "delivery", "Tags": [{"Key": "%s", "Value": "x"}]}
+                """.formatted(key));
 
         AwsException failure = assertThrows(AwsException.class,
                 () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
 
         assertEquals("aws: prefixed tag key names are not allowed for external use.", failure.getMessage());
         verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "[{\"Value\": \"x\"}]                                    | #/Tags/0: required key [Key] not found",
+        "[{\"Key\": \"team\"}]                                   | #/Tags/0: required key [Value] not found",
+        "[{\"Key\": \"team\", \"Value\": {\"Ref\": \"AWS::NoValue\"}}] | #/Tags/0: required key [Value] not found",
+        "[{\"Key\": \"team\", \"Value\": \"x\", \"Extra\": \"y\"}]     | #: extraneous key [Extra] is not permitted",
+        "\"team\"                                              | #/Tags: expected type: JSONArray, found: String",
+        "{\"Key\": \"team\", \"Value\": \"mail\"}                  | #/Tags: expected type: JSONArray, found: JSONObject",
+        "[\"team\"]                                            | #/Tags/0: expected type: JSONObject, found: String",
+        "[{\"Key\": {\"Name\": \"team\"}, \"Value\": \"x\"}]         | #/Tags/0/Key: expected type: String, found: JSONObject"})
+    void tagsOfAnotherShapeThanTheSchemaFailModelValidationBeforeCreation(String tags, String violation)
+            throws Exception {
+        JsonNode properties = props("{\"Name\": \"delivery\", \"Tags\": " + tags + "}");
+
+        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(
+                configurationSetResource(null), properties, ProvisionContexts.standalone(null, null)));
+
+        assertEquals("InvalidRequest", failure.getErrorCode());
+        assertEquals("Model validation failed (" + violation + ")", failure.getMessage());
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "{\"Name\": \"delivery\", \"DeliveryOptions\": {\"TlsPolicy\": \"OPTIONAL\"}, \"Tags\": [{\"Key\": \"team\", \"Value\": \"mail\"}, {\"Key\": \"env\", \"Value\": \"dev\"}]}",
+        "{\"Name\": \"delivery\", \"Tags\": [{\"Key\": \"team\", \"Value\": \"mail\"}, {\"Key\": \"env\", \"Value\": \"prod\"}]}"})
+    void inPlaceUpdateOfASetDeletedOutsideTheStackFailsAsTheHandlerFindsItGone(String updated) throws Exception {
+        StackResource resource = taggedConfigurationSet();
+        when(configurationSets.find("delivery", "us-east-1")).thenReturn(Optional.empty());
+        JsonNode properties = props(updated);
+        ProvisionContext update = taggedUpdateContext();
+
+        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(resource, properties, update));
+
+        assertEquals("NotFound", failure.getErrorCode());
+        assertEquals("Resource of type 'AWS::SES::ConfigurationSet' with identifier 'delivery' was not found.",
+                failure.getMessage());
+        verify(ses, never()).setConfigurationSetDeliveryOptions(any(), any(), any());
+        verify(ses, never()).tagResource(any(), any(), any());
+        verify(ses, never()).untagResource(any(), any(), any());
+        assertFalse(provisioner.retainsFailedUpdateState(resource));
+        assertFalse(provisioner.completeUpdate(resource).applicable());
+        assertTrue(provisioner.rollbackUpdate(resource));
+        verify(ses, times(1)).createConfigurationSet(any(ConfigurationSet.class), any());
+        verify(ses, never()).setConfigurationSetDeliveryOptions(any(), any(), any());
     }
 
     @ParameterizedTest
@@ -1072,9 +1124,9 @@ class SesCfnProvisionerTest {
     @Test
     void updateWithoutTagsUntagsOnlyTheKeysTheStackWrote() throws Exception {
         StackResource resource = taggedConfigurationSet();
-        ConfigurationSet stored = new ConfigurationSet("delivery");
-        stored.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev"), new Tag("outside", "x")));
-        when(configurationSets.get("delivery", "us-east-1")).thenReturn(stored);
+        ConfigurationSet set = new ConfigurationSet("delivery");
+        set.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev"), new Tag("outside", "x")));
+        stored(set);
 
         provisioner.provision(resource, props("{\"Name\": \"delivery\"}"), taggedUpdateContext());
 
@@ -1103,12 +1155,12 @@ class SesCfnProvisionerTest {
     @Test
     void failedTagUpdatePutsBackTheDeliveryOptionsAndTheTagsBeforeItPropagates() throws Exception {
         StackResource resource = taggedConfigurationSet();
-        ConfigurationSet stored = new ConfigurationSet("delivery");
+        ConfigurationSet set = new ConfigurationSet("delivery");
         DeliveryOptions require = new DeliveryOptions();
         require.setTlsPolicy("REQUIRE");
-        stored.setDeliveryOptions(require);
-        stored.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev")));
-        when(configurationSets.get("delivery", "us-east-1")).thenReturn(stored);
+        set.setDeliveryOptions(require);
+        set.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        stored(set);
         doThrow(new AwsException("BadRequestException", "Tags can only contain letters", 400)).doNothing()
                 .when(ses).tagResource(eq(CONFIGURATION_SET_ARN), eq("us-east-1"), any());
         JsonNode properties = props("""
@@ -1131,15 +1183,13 @@ class SesCfnProvisionerTest {
         assertFalse(provisioner.completeUpdate(resource).applicable());
     }
 
-    private static final String CONFIGURATION_SET_ARN = "arn:aws:ses:us-east-1:000000000000:configuration-set/delivery";
-
     /** A set a stack created with team=mail and env=dev, stored with those tags. */
     private StackResource taggedConfigurationSet() throws Exception {
         StackResource resource = configurationSetResource(null);
         provisioner.provision(resource, props(TAGGED_PROPERTIES), context(null));
-        ConfigurationSet stored = new ConfigurationSet("delivery");
-        stored.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev")));
-        when(configurationSets.get("delivery", "us-east-1")).thenReturn(stored);
+        ConfigurationSet set = new ConfigurationSet("delivery");
+        set.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        stored(set);
         return resource;
     }
 
@@ -1147,16 +1197,17 @@ class SesCfnProvisionerTest {
         return configurationSetUpdateContext("delivery", props(TAGGED_PROPERTIES));
     }
 
-    private static final String TAGGED_PROPERTIES = """
-            {"Name": "delivery", "Tags": [{"Key": "team", "Value": "mail"}, {"Key": "env", "Value": "dev"}]}
-            """;
-
     private void storedDeliveryOptions(String name, String tlsPolicy) {
-        ConfigurationSet stored = new ConfigurationSet(name);
+        ConfigurationSet set = new ConfigurationSet(name);
         DeliveryOptions options = new DeliveryOptions();
         options.setTlsPolicy(tlsPolicy);
-        stored.setDeliveryOptions(options);
-        when(configurationSets.get(name, "us-east-1")).thenReturn(stored);
+        set.setDeliveryOptions(options);
+        stored(set);
+    }
+
+    /** SES holds {@code set} in us-east-1. */
+    private void stored(ConfigurationSet set) {
+        when(configurationSets.find(set.getName(), "us-east-1")).thenReturn(Optional.of(set));
     }
 
     private ProvisionContext deliveryOptionsUpdateContext(String priorTlsPolicy) throws Exception {

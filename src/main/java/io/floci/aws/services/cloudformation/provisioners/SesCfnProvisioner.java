@@ -40,9 +40,7 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
     static final String CONFIGURATION_SET_TAG_KEYS_ATTR = "__FlociSesConfigurationSetTagKeys";
     private static final String DELIVERY_OPTIONS = "DeliveryOptions";
     private static final String MAX_DELIVERY_SECONDS = "MaxDeliverySeconds";
-    private static final Set<String> DELIVERY_OPTION_KEYS = Set.of("TlsPolicy", "SendingPoolName", MAX_DELIVERY_SECONDS);
     private static final String TAGS = "Tags";
-    private static final Set<String> TAG_MEMBERS = Set.of("Key", "Value");
     private static final String RESERVED_TAG_KEY_PREFIX = "aws:";
     private static final ObjectMapper MAPPER = new ObjectMapper().findAndRegisterModules();
     private final SesService sesService;
@@ -208,7 +206,9 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
      * the previous template declared, then the tags the stack owns, driven to the template while a
      * tag added outside the stack stays. What they were is recorded first, so a later resource's
      * failure rolls them back, and a failure of the tags puts both back before it propagates
-     * (measured in eu-west-1, 2026-11-29: every failed update leaves the set's tags as they were).
+     * (measured in eu-west-1, 2026-11-29: every failed update leaves the set's tags as they were). A
+     * set deleted outside the stack fails the update as the handler finds it gone, whatever the update
+     * changes, and its rollback leaves it gone (measured in eu-west-1, 2026-11-29).
      */
     private void updateConfigurationSetInPlace(StackResource resource, ProvisionContext ctx, String name,
                                                boolean setsDeliveryOptions, DeliveryOptions deliveryOptions,
@@ -218,7 +218,8 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
         if (!setsDeliveryOptions && touched.isEmpty()) {
             return;
         }
-        ConfigurationSet current = configurationSets.get(name, ctx.region());
+        ConfigurationSet current = configurationSets.find(name, ctx.region())
+                .orElseThrow(() -> CfnExceptions.notFound(CONFIGURATION_SET_TYPE, name));
         String arn = sesArn("configuration-set/" + name, ctx);
         ObjectNode snapshot = MAPPER.createObjectNode();
         snapshot.put("region", ctx.region());
@@ -250,8 +251,9 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
     }
 
     /**
-     * A template tag key starting with {@code aws:} is refused by CloudFormation itself, before the
-     * resource handler runs, with no handler wrapper (measured in eu-west-1, 2026-11-29).
+     * A template tag key starting with {@code aws:}, in any case, is refused by CloudFormation itself,
+     * before the resource handler runs, with no handler wrapper (measured in eu-west-1, 2026-11-29:
+     * aws:reserved, AWS:x and Aws:x).
      */
     private void refuseReservedTagKeys(JsonNode tags) {
         if (tags == null) {
@@ -259,14 +261,16 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
         }
         for (JsonNode tag : tags) {
             JsonNode key = tag.get("Key");
-            if (key != null && key.isTextual() && key.textValue().startsWith(RESERVED_TAG_KEY_PREFIX)) {
+            if (key != null && key.isTextual() && key.textValue().regionMatches(true, 0, RESERVED_TAG_KEY_PREFIX, 0,
+                    RESERVED_TAG_KEY_PREFIX.length())) {
                 throw invalid("aws: prefixed tag key names are not allowed for external use.");
             }
         }
     }
 
     /**
-     * The template's {@code Tags} by key, as the resource handler hands them to SES: a key given
+     * The template's {@code Tags}, as {@code CfnPropertyTypes.Reader} read them, each with its text
+     * {@code Key} and {@code Value}, by key, as the resource handler hands them to SES: a key given
      * twice takes its last value (measured in eu-west-1, 2026-11-29: Key team as a, then as b, gives
      * team=b).
      */
@@ -276,8 +280,7 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
             return tags;
         }
         for (JsonNode tag : read) {
-            validateKeys(tag, TAG_MEMBERS, "Tag");
-            tags.put(text(tag.get("Key"), "Tag.Key"), text(tag.get("Value"), "Tag.Value"));
+            tags.put(tag.get("Key").textValue(), tag.get("Value").textValue());
         }
         return tags;
     }
@@ -302,7 +305,6 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
         if (!(read instanceof ObjectNode options)) {
             return null;
         }
-        validateKeys(options, DELIVERY_OPTION_KEYS, DELIVERY_OPTIONS);
         JsonNode seconds = options.get(MAX_DELIVERY_SECONDS);
         if (seconds != null && seconds.isNumber()) {
             options.put(MAX_DELIVERY_SECONDS, seconds.decimalValue().longValue());

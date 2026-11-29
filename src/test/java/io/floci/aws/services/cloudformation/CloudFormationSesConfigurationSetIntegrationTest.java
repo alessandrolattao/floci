@@ -256,6 +256,28 @@ class CloudFormationSesConfigurationSetIntegrationTest {
                         + "(#/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [maximum])")),
                 Arguments.of("{\"MaxDeliverySeconds\": \"abc\"}", Pattern.quote("Model validation failed "
                         + "(#/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String)")),
+                Arguments.of("\"REQUIRE\"", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions: expected type: JSONObject, found: String)")),
+                Arguments.of("[\"REQUIRE\"]", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions: expected type: JSONObject, found: JSONArray)")),
+                Arguments.of("5", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions: expected type: JSONObject, found: String)")),
+                Arguments.of("true", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions: expected type: JSONObject, found: String)")),
+                Arguments.of("{\"MaxDeliverySeconds\": true}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String)")),
+                Arguments.of("{\"MaxDeliverySeconds\": {\"Seconds\": 300}}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: JSONObject)")),
+                Arguments.of("{\"MaxDeliverySeconds\": [300]}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: JSONArray)")),
+                Arguments.of("{\"TlsPolicy\": {\"Value\": \"REQUIRE\"}}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/TlsPolicy: expected type: String, found: JSONObject)")),
+                Arguments.of("{\"TlsPolicy\": [\"REQUIRE\"]}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/TlsPolicy: expected type: String, found: JSONArray)")),
+                Arguments.of("{\"TlsPolicy\": \"REQUIRE\", \"SharedPoolDeliveryMode\": \"x\"}", Pattern.quote(
+                        "Model validation failed (#: extraneous key [SharedPoolDeliveryMode] is not permitted)")),
+                Arguments.of("{\"Bogus\": \"x\"}",
+                        Pattern.quote("Model validation failed (#: extraneous key [Bogus] is not permitted)")),
                 Arguments.of("{\"SendingPoolName\": \"<pool>\"}", "SendingPool <<pool>> doesn't exist" + sdkCall),
                 Arguments.of("{\"TlsPolicy\": \"REQUIRED\"}", "1 validation error detected: Value at '[A-Za-z.]+' "
                         + "failed to satisfy constraint: Member must satisfy enum value set: \\[OPTIONAL, REQUIRE\\]"
@@ -368,7 +390,7 @@ class CloudFormationSesConfigurationSetIntegrationTest {
     void tagsAwsRefusesFailTheCreateWithItsMessage(String tags, String reason) {
         String setName = stackName + "-tags";
         cfn.createStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate(
-                tagged(setName, tags))));
+                "{\"Name\": \"" + setName + "\", \"Tags\": " + tags + "}")));
 
         CfnStackWaits.awaitStatus(cfn, stackName, "ROLLBACK_COMPLETE");
         assertEquals(reason, CfnStackWaits.failedResourceReason(stackName));
@@ -380,13 +402,28 @@ class CloudFormationSesConfigurationSetIntegrationTest {
     }
 
     static Stream<Arguments> refusedTags() {
+        String reserved = "aws: prefixed tag key names are not allowed for external use.";
         return Stream.of(
-                Arguments.of("{\"Key\": \"aws:reserved\", \"Value\": \"x\"}",
-                        "aws: prefixed tag key names are not allowed for external use."),
-                Arguments.of("{\"Key\": \"" + "k".repeat(129) + "\", \"Value\": \"x\"}",
+                Arguments.of("[{\"Key\": \"aws:reserved\", \"Value\": \"x\"}]", reserved),
+                Arguments.of("[{\"Key\": \"AWS:x\", \"Value\": \"x\"}]", reserved),
+                Arguments.of("[{\"Key\": \"Aws:x\", \"Value\": \"x\"}]", reserved),
+                Arguments.of("[{\"Key\": \"" + "k".repeat(129) + "\", \"Value\": \"x\"}]",
                         "Model validation failed (#/Tags/0/Key: expected maxLength: 128, actual: 129)"),
-                Arguments.of(numberedTags(51),
-                        "Model validation failed (#/Tags: expected maximum item count: 50, found: 51)"));
+                Arguments.of("[" + numberedTags(51) + "]",
+                        "Model validation failed (#/Tags: expected maximum item count: 50, found: 51)"),
+                Arguments.of("[{\"Value\": \"x\"}]", "Model validation failed (#/Tags/0: required key [Key] not found)"),
+                Arguments.of("[{\"Key\": \"team\"}]",
+                        "Model validation failed (#/Tags/0: required key [Value] not found)"),
+                Arguments.of("[{\"Key\": \"team\", \"Value\": {\"Ref\": \"AWS::NoValue\"}}]",
+                        "Model validation failed (#/Tags/0: required key [Value] not found)"),
+                Arguments.of("[{\"Key\": \"team\", \"Value\": \"x\", \"Extra\": \"y\"}]",
+                        "Model validation failed (#: extraneous key [Extra] is not permitted)"),
+                Arguments.of("\"team\"", "Model validation failed (#/Tags: expected type: JSONArray, found: String)"),
+                Arguments.of("{\"Key\": \"team\", \"Value\": \"mail\"}",
+                        "Model validation failed (#/Tags: expected type: JSONArray, found: JSONObject)"),
+                Arguments.of("[\"team\"]", "Model validation failed (#/Tags/0: expected type: JSONObject, found: String)"),
+                Arguments.of("[{\"Key\": {\"Name\": \"team\"}, \"Value\": \"x\"}]",
+                        "Model validation failed (#/Tags/0/Key: expected type: String, found: JSONObject)"));
     }
 
     @Test
@@ -415,6 +452,36 @@ class CloudFormationSesConfigurationSetIntegrationTest {
         assertEquals("Model validation failed (#/Tags: expected maximum item count: 50, found: 51)",
                 CfnStackWaits.failedResourceReason(stackName));
         assertEquals(Map.of("team", "mail", "env", "dev"), tags(setName));
+    }
+
+    @ParameterizedTest
+    @MethodSource("updatesOfADeletedSet")
+    void anUpdateOfASetDeletedOutsideTheStackFailsAsNotFoundAndLeavesItGone(String deliveryOptions, String tags) {
+        String setName = stackName + "-gone";
+        CfnStackWaits.createStack(cfn, stackName, configurationSetTemplate("""
+                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "REQUIRE"}, "Tags": [{"Key": "team", "Value": "mail"}]}
+                """.formatted(setName)), "CREATE_COMPLETE");
+        ses.deleteConfigurationSet(request -> request.configurationSetName(setName));
+
+        cfn.updateStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate("""
+                {"Name": "%s", "DeliveryOptions": %s, "Tags": %s}
+                """.formatted(setName, deliveryOptions, tags))));
+
+        CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
+        assertEquals("Resource of type 'AWS::SES::ConfigurationSet' with identifier '" + setName + "' was not found.",
+                CfnStackWaits.failedResourceReason(stackName));
+        assertTrue(hasEvent("ConfigurationSet", "UPDATE_FAILED"));
+        assertEquals("The following resource(s) failed to update: [ConfigurationSet].",
+                stackReason("UPDATE_ROLLBACK_IN_PROGRESS"));
+        assertThrows(NotFoundException.class,
+                () -> ses.getConfigurationSet(request -> request.configurationSetName(setName)));
+    }
+
+    static Stream<Arguments> updatesOfADeletedSet() {
+        return Stream.of(
+                Arguments.of("{\"TlsPolicy\": \"OPTIONAL\"}", "[{\"Key\": \"team\", \"Value\": \"mail\"}]"),
+                Arguments.of("{\"TlsPolicy\": \"REQUIRE\"}",
+                        "[{\"Key\": \"team\", \"Value\": \"mail\"}, {\"Key\": \"env\", \"Value\": \"dev\"}]"));
     }
 
     @Test

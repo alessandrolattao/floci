@@ -208,7 +208,7 @@ final class CfnPropertyTypes {
             }
             Shape shape = model.shapes().get(shapeName);
             if ("list".equals(shape.type()) && "string".equals(model.shapes().get(shape.element()).type())) {
-                return readStringList(path, property, raw);
+                return readStringList(path, property, raw, shape);
             }
             JsonNode value = raw.isContainerNode() && !CloudFormationTemplateEngine.callsIntrinsic(raw)
                     ? raw : engine.resolveNode(raw);
@@ -284,9 +284,10 @@ final class CfnPropertyTypes {
         /**
          * A literal list keeps its blank entries where the template put them, as CloudFormation
          * passes it on, and an item that is an object or a list is refused by its index, as for any
-         * string; any other value is read as {@link CfnPropertyTypes#readStringList} says.
+         * string; any other value is read as {@link CfnPropertyTypes#readStringList} says. The list
+         * read is checked against {@code shape}'s constraints as any other list.
          */
-        private JsonNode readStringList(String path, String property, JsonNode raw) {
+        private JsonNode readStringList(String path, String property, JsonNode raw, Shape shape) {
             List<String> values;
             if (raw.isArray()) {
                 boolean strings = true;
@@ -310,6 +311,7 @@ final class CfnPropertyTypes {
             }
             ArrayNode out = JsonNodeFactory.instance.arrayNode();
             values.forEach(out::add);
+            checkList(path, shape, out);
             return out;
         }
 
@@ -341,8 +343,14 @@ final class CfnPropertyTypes {
      * {@code AWS::SES::ConfigurationSet}'s handler does (measured in eu-west-1, 2026-11-29): "Model
      * validation failed (#/DeliveryOptions/TlsPolicy: failed validation constraint for keyword
      * [pattern])", "(#/Tags/0/Key: expected maxLength: 128, actual: 129)", "(#/Tags: expected maximum
-     * item count: 50, found: 51)". A provisioner opts in once its resource type's handler is measured
-     * to check them.
+     * item count: 50, found: 51)". With no template validation before it, the same handler checks
+     * the schema's {@code type}, {@code required} and {@code additionalProperties} too: a value of
+     * another type where an object, a list, a string or a number is expected, a scalar named String
+     * as CloudFormation hands it over as text, "(#/DeliveryOptions: expected type: JSONObject, found:
+     * String)", "(#/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String)" for
+     * true; a missing member, "(#/Tags/0: required key [Key] not found)"; and an unknown member at
+     * any depth, at {@code #}, "(#: extraneous key [SharedPoolDeliveryMode] is not permitted)". A
+     * provisioner opts in once its resource type's handler is measured to check them.
      */
     static final class Reader extends ShapeWalk {
 
@@ -391,7 +399,32 @@ final class CfnPropertyTypes {
 
         @Override
         void mismatch(String path, String property, String expected, String found) {
-            throw templateMismatch(property, expected, found);
+            if (!schemaKeywords) {
+                throw templateMismatch(property, expected, found);
+            }
+            recordModelFailure(path, "expected type: " + expected + ", found: " + found);
+        }
+
+        @Override
+        void checkRequired(String path, JsonNode value, Shape shape) {
+            if (!schemaKeywords) {
+                return;
+            }
+            for (String member : shape.required()) {
+                JsonNode given = value.get(member);
+                if (given == null || given.isNull()) {
+                    recordModelFailure(path, "required key [" + member + "] not found");
+                }
+            }
+        }
+
+        @Override
+        JsonNode readUnknown(String path, String name, JsonNode raw) {
+            if (!schemaKeywords) {
+                return super.readUnknown(path, name, raw);
+            }
+            recordModelFailure("", "extraneous key [" + name + "] is not permitted");
+            return null;
         }
 
         @Override
@@ -425,10 +458,20 @@ final class CfnPropertyTypes {
         /**
          * A number, or text that spells one once trimmed, which becomes that number ("300", "+300",
          * " 300" and "450.5" pass, measured in eu-west-1, 2026-11-29); other text fails model
-         * validation as a String. An object, a list or a boolean is taken as it is.
+         * validation as a String. An object, a list or a boolean is taken as it is, unless the
+         * schema's keywords are checked: then an object or a list fails as what it is, and a boolean,
+         * handed over as its text, as a String.
          */
         @Override
         JsonNode readNumber(String path, String property, JsonNode value, Shape shape) {
+            if (schemaKeywords && value.isContainerNode()) {
+                mismatch(path, property, "Number", containerName(value));
+                return null;
+            }
+            if (schemaKeywords && value.isBoolean()) {
+                recordModelFailure(path, "Number", "");
+                return value;
+            }
             JsonNode number = value;
             if (value.isTextual()) {
                 try {
@@ -475,7 +518,7 @@ final class CfnPropertyTypes {
 
         private void recordModelFailure(String path, String violation) {
             if (modelFailure == null) {
-                modelFailure = modelValidation("#/" + path + ": " + violation + ")");
+                modelFailure = modelValidation(pointer(path) + ": " + violation + ")");
             }
         }
     }
@@ -681,10 +724,6 @@ final class CfnPropertyTypes {
             return String.join("/", List.of(common).subList(0, length));
         }
 
-        private static String pointer(String path) {
-            return path.isEmpty() ? "#" : "#/" + path;
-        }
-
         /** One violation of the model at {@code path}; schema keyword failures use grouped output. */
         private record Violation(String path, String message, boolean grouped) {
 
@@ -718,6 +757,11 @@ final class CfnPropertyTypes {
             return "expected maxLength: " + shape.maxLength() + ", actual: " + length;
         }
         return null;
+    }
+
+    /** Model validation's JSON pointer to the value at {@code path}: {@code #} for the properties themselves. */
+    private static String pointer(String path) {
+        return path.isEmpty() ? "#" : "#/" + path;
     }
 
     /** Model validation's violation of the schema keyword {@code keyword}. */

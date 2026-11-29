@@ -37,11 +37,13 @@ class CfnPropertyTypesTest {
                   "Limits": "AWS::Test::Thing/Limits"}},
                 "AWS::Test::Thing/Limits": {"type": "structure", "members": {
                   "Policy": "AWS::Test::Thing/Limits.Policy", "Seconds": "AWS::Test::Thing/Limits.Seconds",
-                  "Label": "AWS::Test::Thing/Limits.Label", "Pairs": "AWS::Test::Thing/Limits.Pairs"}},
+                  "Label": "AWS::Test::Thing/Limits.Label", "Pairs": "AWS::Test::Thing/Limits.Pairs",
+                  "Names": "AWS::Test::Thing/Limits.Names"}},
                 "AWS::Test::Thing/Limits.Policy": {"type": "string", "pattern": "REQUIRE|OPTIONAL"},
                 "AWS::Test::Thing/Limits.Label": {"type": "string", "minLength": 1, "maxLength": 4},
                 "AWS::Test::Thing/Limits.Pairs": {"type": "list", "member": "AWS::Test::Thing/Pair", "maxItems": 2},
-                "AWS::Test::Thing/Pair": {"type": "structure", "members": {"Key": "String"}},
+                "AWS::Test::Thing/Limits.Names": {"type": "list", "member": "String", "maxItems": 2},
+                "AWS::Test::Thing/Pair": {"type": "structure", "members": {"Key": "String"}, "required": ["Key"]},
                 "AWS::Test::Thing/Limits.Seconds": {"type": "double", "minimum": 300, "maximum": 50400},
                 "AWS::Test::Thing/Config": {"type": "structure", "members": {
                   "Headers": "AWS::Test::Thing/Config.Headers", "Count": "Integer",
@@ -126,11 +128,19 @@ class CfnPropertyTypesTest {
     @Test
     void schemaKeywordsAreLeftUncheckedUnlessTheProvisionerOptsIn() {
         String limits = "{\"Limits\": {\"Policy\": \"BOGUS\", \"Seconds\": 299, \"Label\": \"\","
-                + " \"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}, {\"Key\": \"c\"}]}}";
+                + " \"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}, {\"Key\": \"c\"}, {}],"
+                + " \"Names\": [\"a\", \"b\", \"c\"], \"Extra\": \"x\"}}";
 
         assertEquals(json(limits), read(limits, "AWS::Test::Thing"));
         String longLabel = "{\"Limits\": {\"Label\": \"abcde\"}}";
         assertEquals(json(longLabel), read(longLabel, "AWS::Test::Thing"));
+        for (String seconds : new String[] {"true", "{\"a\": 1}", "[300]"}) {
+            String written = "{\"Limits\": {\"Seconds\": " + seconds + "}}";
+            assertEquals(json(written), read(written, "AWS::Test::Thing"), seconds);
+        }
+        AwsException e = assertThrows(AwsException.class, () -> read("{\"Limits\": \"x\"}", "AWS::Test::Thing"));
+        assertEquals("ValidationError", e.getErrorCode());
+        assertEquals("Property [Limits] expected type: JSONObject, found: String", e.getMessage());
     }
 
     @ParameterizedTest
@@ -162,8 +172,59 @@ class CfnPropertyTypesTest {
                         "Model validation failed (#/Config/Limits/Label: expected maxLength: 4, actual: 5)"),
                 Arguments.of("{\"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}, {\"Key\": \"c\"}]}",
                         "Model validation failed (#/Config/Limits/Pairs: expected maximum item count: 2, found: 3)"),
+                Arguments.of("{\"Names\": [\"a\", \"b\", \"c\"]}",
+                        "Model validation failed (#/Config/Limits/Names: expected maximum item count: 2, found: 3)"),
                 Arguments.of("{\"Seconds\": \"abc\"}",
                         "Model validation failed (#/Config/Limits/Seconds: expected type: Number, found: String)"));
+    }
+
+    /**
+     * An opted-in read is the handler's model validation, which also checks the schema's {@code type},
+     * {@code required} and {@code additionalProperties}, as an {@code AWS::SES::ConfigurationSet}'s handler
+     * does with no template validation before it (measured in eu-west-1, 2026-11-29): a value of another
+     * type fails by its whole path, a scalar named String, and an unknown member at any depth at {@code #}.
+     */
+    @ParameterizedTest
+    @MethodSource("schemaTypeViolations")
+    void anOptedInReadFailsModelValidationOnTheSchemaTypeRequiredAndAdditionalProperties(String config,
+                                                                                         String violation) {
+        AwsException e = assertThrows(AwsException.class,
+                () -> readCheckingSchemaKeywords(config, "AWS::Test::Thing"));
+
+        assertEquals("InvalidRequest", e.getErrorCode());
+        assertEquals("Model validation failed (" + violation + ")", e.getMessage());
+    }
+
+    static Stream<Arguments> schemaTypeViolations() {
+        String limits = "#/Config/Limits: expected type: JSONObject, found: ";
+        String seconds = "#/Config/Limits/Seconds: expected type: Number, found: ";
+        return Stream.of(
+                Arguments.of("{\"Limits\": \"x\"}", limits + "String"),
+                Arguments.of("{\"Limits\": 5}", limits + "String"),
+                Arguments.of("{\"Limits\": true}", limits + "String"),
+                Arguments.of("{\"Limits\": [\"x\"]}", limits + "JSONArray"),
+                Arguments.of("{\"Limits\": {\"Seconds\": true}}", seconds + "String"),
+                Arguments.of("{\"Limits\": {\"Seconds\": {\"a\": 1}}}", seconds + "JSONObject"),
+                Arguments.of("{\"Limits\": {\"Seconds\": [300]}}", seconds + "JSONArray"),
+                Arguments.of("{\"Limits\": {\"Policy\": {\"a\": 1}}}",
+                        "#/Config/Limits/Policy: expected type: String, found: JSONObject"),
+                Arguments.of("{\"Limits\": {\"Policy\": [\"REQUIRE\"]}}",
+                        "#/Config/Limits/Policy: expected type: String, found: JSONArray"),
+                Arguments.of("{\"Limits\": {\"Pairs\": \"a\"}}",
+                        "#/Config/Limits/Pairs: expected type: JSONArray, found: String"),
+                Arguments.of("{\"Limits\": {\"Pairs\": {\"Key\": \"a\"}}}",
+                        "#/Config/Limits/Pairs: expected type: JSONArray, found: JSONObject"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [\"a\"]}}",
+                        "#/Config/Limits/Pairs/0: expected type: JSONObject, found: String"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [{\"Key\": {\"a\": 1}}]}}",
+                        "#/Config/Limits/Pairs/0/Key: expected type: String, found: JSONObject"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [{}]}}", "#/Config/Limits/Pairs/0: required key [Key] not found"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [{\"Key\": {\"Ref\": \"AWS::NoValue\"}}]}}",
+                        "#/Config/Limits/Pairs/0: required key [Key] not found"),
+                Arguments.of("{\"Limits\": {\"Policy\": \"REQUIRE\", \"Extra\": \"x\"}}",
+                        "#: extraneous key [Extra] is not permitted"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [{\"Key\": \"a\", \"Extra\": \"x\"}]}}",
+                        "#: extraneous key [Extra] is not permitted"));
     }
 
     @Test
@@ -175,7 +236,8 @@ class CfnPropertyTypesTest {
         assertEquals(0, BigDecimal.valueOf(50400).compareTo(read.path("Limits").path("Seconds").decimalValue()));
         assertEquals(300, readCheckingSchemaKeywords("{\"Limits\": {\"Seconds\": 300}}", "AWS::Test::Thing")
                 .path("Limits").path("Seconds").intValue());
-        String withinLimits = "{\"Limits\": {\"Label\": \"\uD83D\uDE00bcd\", \"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}]}}";
+        String withinLimits = "{\"Limits\": {\"Label\": \"\uD83D\uDE00bcd\", \"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}],"
+                + " \"Names\": [\"a\", \"b\"]}}";
         assertEquals(json(withinLimits), readCheckingSchemaKeywords(withinLimits, "AWS::Test::Thing"));
     }
 
