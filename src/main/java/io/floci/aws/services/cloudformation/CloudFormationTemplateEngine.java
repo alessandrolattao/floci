@@ -1132,4 +1132,15 @@ public class CloudFormationTemplateEngine {
         return message + " (Service: " + service + "; Status Code: " + status + "; Error Code: " + errorCode
                 + "; Request ID: " + UUID.randomUUID() + "; Proxy: null)";
     }
+
+    /**
+     * The message of an error a service call returned, as the AWS SDK for Java 2 describes it: the
+     * service's message followed by the call. A resource handler reports a service's refusal so, as in
+     * "SendingPool &lt;pool&gt; doesn't exist (Service: SesV2, Status Code: 400, Request ID: ...)
+     * (SDK Attempt Count: 1)" (measured in eu-west-1, 2026-11-29).
+     */
+    public static String sdkV2ErrorMessage(String message, String service, int status) {
+        return message + " (Service: " + service + ", Status Code: " + status + ", Request ID: "
+                + UUID.randomUUID() + ") (SDK Attempt Count: 1)";
+    }
 }

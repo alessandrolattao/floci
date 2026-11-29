@@ -11,6 +11,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -31,7 +33,18 @@ class CfnPropertyTypesTest {
               "operations": {"AWS::Test::Thing": "AWS::Test::Thing"},
               "shapes": {
                 "AWS::Test::Thing": {"type": "structure", "members": {
-                  "Config": "AWS::Test::Thing/Config", "Pattern": "Json", "Ratio": "Double"}},
+                  "Config": "AWS::Test::Thing/Config", "Pattern": "Json", "Ratio": "Double",
+                  "Limits": "AWS::Test::Thing/Limits"}},
+                "AWS::Test::Thing/Limits": {"type": "structure", "members": {
+                  "Policy": "AWS::Test::Thing/Limits.Policy", "Seconds": "AWS::Test::Thing/Limits.Seconds",
+                  "Label": "AWS::Test::Thing/Limits.Label", "Pairs": "AWS::Test::Thing/Limits.Pairs",
+                  "Names": "AWS::Test::Thing/Limits.Names"}},
+                "AWS::Test::Thing/Limits.Policy": {"type": "string", "pattern": "REQUIRE|OPTIONAL"},
+                "AWS::Test::Thing/Limits.Label": {"type": "string", "minLength": 1, "maxLength": 4},
+                "AWS::Test::Thing/Limits.Pairs": {"type": "list", "member": "AWS::Test::Thing/Pair", "maxItems": 2},
+                "AWS::Test::Thing/Limits.Names": {"type": "list", "member": "String", "maxItems": 2},
+                "AWS::Test::Thing/Pair": {"type": "structure", "members": {"Key": "String"}, "required": ["Key"]},
+                "AWS::Test::Thing/Limits.Seconds": {"type": "double", "minimum": 300, "maximum": 50400},
                 "AWS::Test::Thing/Config": {"type": "structure", "members": {
                   "Headers": "AWS::Test::Thing/Config.Headers", "Count": "Integer",
                   "Children": "AWS::Test::Thing/Config.Children"}},
@@ -57,6 +70,8 @@ class CfnPropertyTypesTest {
                 CfnPropertyTypes.propertyShape("AWS::AutoScaling::LaunchConfiguration", "MetadataOptions"));
         assertEquals("AWS::ECS::TaskDefinition.ContainerDefinitions",
                 CfnPropertyTypes.propertyShape("AWS::ECS::TaskDefinition", "ContainerDefinitions"));
+        assertEquals("AWS::SES::ConfigurationSet/DeliveryOptions",
+                CfnPropertyTypes.propertyShape("AWS::SES::ConfigurationSet", "DeliveryOptions"));
     }
 
     @Test
@@ -86,10 +101,192 @@ class CfnPropertyTypesTest {
 
     @Test
     void aValueTheSchemaLeavesFreeIsResolvedAsItIs() {
-        JsonNode read = read("{\"Pattern\": {\"source\": [{\"Fn::Sub\": \"app\"}]}, \"Ratio\": \"half\"}",
-                "AWS::Test::Thing");
+        JsonNode read = read("{\"Pattern\": {\"source\": [{\"Fn::Sub\": \"app\"}]}}", "AWS::Test::Thing");
 
-        assertEquals(json("{\"Pattern\": {\"source\": [\"app\"]}, \"Ratio\": \"half\"}"), read);
+        assertEquals(json("{\"Pattern\": {\"source\": [\"app\"]}}"), read);
+    }
+
+    @Test
+    void numberTextIsReadAsTheNumberItSpellsOnceTrimmed() {
+        for (String text : new String[] {"300", "+300", " 300", "450.5"}) {
+            JsonNode read = read("{\"Ratio\": \"" + text + "\"}", "AWS::Test::Thing").path("Ratio");
+
+            assertTrue(read.isNumber(), text);
+            assertEquals(0, new BigDecimal(text.trim()).compareTo(read.decimalValue()), text);
+        }
+        assertEquals(json("{\"Ratio\": 0.5}"), read("{\"Ratio\": 0.5}", "AWS::Test::Thing"));
+    }
+
+    @Test
+    void textThatSpellsNoNumberFailsModelValidationAsAString() {
+        AwsException e = assertThrows(AwsException.class, () -> read("{\"Ratio\": \"abc\"}", "AWS::Test::Thing"));
+
+        assertEquals("InvalidRequest", e.getErrorCode());
+        assertEquals("Model validation failed (#/Config/Ratio: expected type: Number, found: String)", e.getMessage());
+    }
+
+    @Test
+    void schemaKeywordsAreLeftUncheckedUnlessTheProvisionerOptsIn() {
+        String limits = "{\"Limits\": {\"Policy\": \"BOGUS\", \"Seconds\": 299, \"Label\": \"\","
+                + " \"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}, {\"Key\": \"c\"}, {}],"
+                + " \"Names\": [\"a\", \"b\", \"c\"], \"Extra\": \"x\"}}";
+
+        assertEquals(json(limits), read(limits, "AWS::Test::Thing"));
+        String longLabel = "{\"Limits\": {\"Label\": \"abcde\"}}";
+        assertEquals(json(longLabel), read(longLabel, "AWS::Test::Thing"));
+        for (String seconds : new String[] {"true", "{\"a\": 1}", "[300]"}) {
+            String written = "{\"Limits\": {\"Seconds\": " + seconds + "}}";
+            assertEquals(json(written), read(written, "AWS::Test::Thing"), seconds);
+        }
+        AwsException e = assertThrows(AwsException.class, () -> read("{\"Limits\": \"x\"}", "AWS::Test::Thing"));
+        assertEquals("ValidationError", e.getErrorCode());
+        assertEquals("Property [Limits] expected type: JSONObject, found: String", e.getMessage());
+    }
+
+    @ParameterizedTest
+    @MethodSource("schemaKeywordViolations")
+    void anOptedInReadFailsModelValidationOnTheSchemaKeyword(String limits, String message) {
+        AwsException e = assertThrows(AwsException.class,
+                () -> readCheckingSchemaKeywords("{\"Limits\": " + limits + "}", "AWS::Test::Thing"));
+
+        assertEquals("InvalidRequest", e.getErrorCode());
+        assertEquals(message, e.getMessage());
+    }
+
+    static Stream<Arguments> schemaKeywordViolations() {
+        String pattern = "Model validation failed (#/Config/Limits/Policy: failed validation constraint for keyword [pattern])";
+        String minimum = "Model validation failed (#/Config/Limits/Seconds: failed validation constraint for keyword [minimum])";
+        String maximum = "Model validation failed (#/Config/Limits/Seconds: failed validation constraint for keyword [maximum])";
+        return Stream.of(
+                Arguments.of("{\"Policy\": \"BOGUS\"}", pattern),
+                Arguments.of("{\"Policy\": 1}", pattern),
+                Arguments.of("{\"Seconds\": 299}", minimum),
+                Arguments.of("{\"Seconds\": 299.5}", minimum),
+                Arguments.of("{\"Seconds\": \"299\"}", minimum),
+                Arguments.of("{\"Seconds\": 50401}", maximum),
+                Arguments.of("{\"Label\": \"\"}",
+                        "Model validation failed (#/Config/Limits/Label: expected minLength: 1, actual: 0)"),
+                Arguments.of("{\"Label\": \"abcde\"}",
+                        "Model validation failed (#/Config/Limits/Label: expected maxLength: 4, actual: 5)"),
+                Arguments.of("{\"Label\": \"\uD83D\uDE00bcde\"}",
+                        "Model validation failed (#/Config/Limits/Label: expected maxLength: 4, actual: 5)"),
+                Arguments.of("{\"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}, {\"Key\": \"c\"}]}",
+                        "Model validation failed (#/Config/Limits/Pairs: expected maximum item count: 2, found: 3)"),
+                Arguments.of("{\"Names\": [\"a\", \"b\", \"c\"]}",
+                        "Model validation failed (#/Config/Limits/Names: expected maximum item count: 2, found: 3)"),
+                Arguments.of("{\"Seconds\": \"abc\"}",
+                        "Model validation failed (#/Config/Limits/Seconds: expected type: Number, found: String)"));
+    }
+
+    /**
+     * An opted-in read is the handler's model validation, which also checks the schema's {@code type},
+     * {@code required} and {@code additionalProperties}, as an {@code AWS::SES::ConfigurationSet}'s handler
+     * does with no template validation before it (measured in eu-west-1, 2026-11-29): a value of another
+     * type fails by its whole path, a scalar named String, and an unknown member at any depth at {@code #}.
+     */
+    @ParameterizedTest
+    @MethodSource("schemaTypeViolations")
+    void anOptedInReadFailsModelValidationOnTheSchemaTypeRequiredAndAdditionalProperties(String config,
+                                                                                         String violation) {
+        AwsException e = assertThrows(AwsException.class,
+                () -> readCheckingSchemaKeywords(config, "AWS::Test::Thing"));
+
+        assertEquals("InvalidRequest", e.getErrorCode());
+        assertEquals("Model validation failed (" + violation + ")", e.getMessage());
+    }
+
+    static Stream<Arguments> schemaTypeViolations() {
+        String limits = "#/Config/Limits: expected type: JSONObject, found: ";
+        String seconds = "#/Config/Limits/Seconds: expected type: Number, found: ";
+        return Stream.of(
+                Arguments.of("{\"Limits\": \"x\"}", limits + "String"),
+                Arguments.of("{\"Limits\": 5}", limits + "String"),
+                Arguments.of("{\"Limits\": true}", limits + "String"),
+                Arguments.of("{\"Limits\": [\"x\"]}", limits + "JSONArray"),
+                Arguments.of("{\"Limits\": {\"Seconds\": true}}", seconds + "String"),
+                Arguments.of("{\"Limits\": {\"Seconds\": {\"a\": 1}}}", seconds + "JSONObject"),
+                Arguments.of("{\"Limits\": {\"Seconds\": [300]}}", seconds + "JSONArray"),
+                Arguments.of("{\"Limits\": {\"Policy\": {\"a\": 1}}}",
+                        "#/Config/Limits/Policy: expected type: String, found: JSONObject"),
+                Arguments.of("{\"Limits\": {\"Policy\": [\"REQUIRE\"]}}",
+                        "#/Config/Limits/Policy: expected type: String, found: JSONArray"),
+                Arguments.of("{\"Limits\": {\"Pairs\": \"a\"}}",
+                        "#/Config/Limits/Pairs: expected type: JSONArray, found: String"),
+                Arguments.of("{\"Limits\": {\"Pairs\": {\"Key\": \"a\"}}}",
+                        "#/Config/Limits/Pairs: expected type: JSONArray, found: JSONObject"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [\"a\"]}}",
+                        "#/Config/Limits/Pairs/0: expected type: JSONObject, found: String"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [{\"Key\": {\"a\": 1}}]}}",
+                        "#/Config/Limits/Pairs/0/Key: expected type: String, found: JSONObject"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [{}]}}", "#/Config/Limits/Pairs/0: required key [Key] not found"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [{\"Key\": {\"Ref\": \"AWS::NoValue\"}}]}}",
+                        "#/Config/Limits/Pairs/0: required key [Key] not found"),
+                Arguments.of("{\"Limits\": {\"Policy\": \"REQUIRE\", \"Extra\": \"x\"}}",
+                        "#: extraneous key [Extra] is not permitted"),
+                Arguments.of("{\"Limits\": {\"Pairs\": [{\"Key\": \"a\", \"Extra\": \"x\"}]}}",
+                        "#: extraneous key [Extra] is not permitted"));
+    }
+
+    /**
+     * Several violations of an opted-in read, as an {@code AWS::SES::ConfigurationSet}'s handler reports
+     * them (measured in eu-west-1, 2026-11-29): grouped where their paths meet when every value converts,
+     * the members in a Java {@code HashMap}'s order of their names (Policy before Label); every violation
+     * of the values as handed over, one per line, when one does not convert, a number as a String and an
+     * unknown member at its object first; otherwise the first unknown member alone, at {@code #}.
+     */
+    @ParameterizedTest
+    @MethodSource("severalSchemaViolations")
+    void anOptedInReadReportsSeveralViolationsAsTheHandlerDoes(String config, String message) {
+        AwsException e = assertThrows(AwsException.class,
+                () -> readCheckingSchemaKeywords(config, "AWS::Test::Thing"));
+
+        assertEquals("InvalidRequest", e.getErrorCode());
+        assertEquals(message, e.getMessage());
+    }
+
+    static Stream<Arguments> severalSchemaViolations() {
+        return Stream.of(
+                Arguments.of("{\"Limits\": {\"Label\": \"abcde\", \"Policy\": \"BOGUS\"}}",
+                        "Model validation failed (#/Config/Limits: 2 schema violations found)\n"
+                                + "#/Config/Limits/Policy: failed validation constraint for keyword [pattern]"
+                                + " (#/Config/Limits/Policy)\n"
+                                + "#/Config/Limits/Label: expected maxLength: 4, actual: 5 (#/Config/Limits/Label)"),
+                Arguments.of("{\"Limits\": {\"Seconds\": 300, \"Policy\": {\"a\": 1}}}",
+                        "Model validation failed (#/Config/Limits/Policy: expected type: String, found: JSONObject\n"
+                                + "#/Config/Limits/Seconds: expected type: Number, found: String)"),
+                Arguments.of("{\"Limits\": {\"Seconds\": true, \"Extra\": \"x\"}}",
+                        "Model validation failed (#/Config/Limits: extraneous key [Extra] is not permitted\n"
+                                + "#/Config/Limits/Seconds: expected type: Number, found: String)"),
+                Arguments.of("{\"Limits\": {\"Policy\": \"BOGUS\", \"Other\": \"y\", \"Extra\": \"x\"}}",
+                        "Model validation failed (#: extraneous key [Extra] is not permitted)"));
+    }
+
+    @Test
+    void anOptedInReadTakesWhatTheUnanchoredPatternAndTheRangeAllow() {
+        JsonNode read = readCheckingSchemaKeywords(
+                "{\"Limits\": {\"Policy\": \"REQUIRED\", \"Seconds\": \"50400\"}}", "AWS::Test::Thing");
+
+        assertEquals("REQUIRED", read.path("Limits").path("Policy").textValue());
+        assertEquals(0, BigDecimal.valueOf(50400).compareTo(read.path("Limits").path("Seconds").decimalValue()));
+        assertEquals(300, readCheckingSchemaKeywords("{\"Limits\": {\"Seconds\": 300}}", "AWS::Test::Thing")
+                .path("Limits").path("Seconds").intValue());
+        String withinLimits = "{\"Limits\": {\"Label\": \"\uD83D\uDE00bcd\", \"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}],"
+                + " \"Names\": [\"a\", \"b\"]}}";
+        assertEquals(json(withinLimits), readCheckingSchemaKeywords(withinLimits, "AWS::Test::Thing"));
+    }
+
+    @Test
+    void wholeNumberTextBecomesTheNumberAndAnyOtherValueStaysAsItIs() {
+        for (String whole : new String[] {"300", "-5", "123456789012345678901234567890"}) {
+            JsonNode read = CfnPropertyTypes.wholeNumberFromText(json("\"" + whole + "\""));
+            assertTrue(read.isIntegralNumber(), whole);
+            assertEquals(new BigInteger(whole), read.bigIntegerValue());
+        }
+        for (String kept : new String[] {"\"4.5\"", "\"abc\"", "\" 300\"", "\"+300\"", "\"\"", "300", "4.5",
+                "true", "{}"}) {
+            assertEquals(json(kept), CfnPropertyTypes.wholeNumberFromText(json(kept)), kept);
+        }
+        assertNull(CfnPropertyTypes.wholeNumberFromText(null));
     }
 
     @Test
@@ -535,7 +732,14 @@ class CfnPropertyTypesTest {
     }
 
     private static JsonNode read(String value, String shape) {
-        CfnPropertyTypes.Reader reader = new CfnPropertyTypes.Reader(engine(), MODEL);
+        return read(new CfnPropertyTypes.Reader(engine(), MODEL), value, shape);
+    }
+
+    private static JsonNode readCheckingSchemaKeywords(String value, String shape) {
+        return read(new CfnPropertyTypes.Reader(engine(), MODEL).checkingSchemaKeywords(), value, shape);
+    }
+
+    private static JsonNode read(CfnPropertyTypes.Reader reader, String value, String shape) {
         JsonNode read = reader.read("Config", json(value), shape);
         reader.finish();
         return read;

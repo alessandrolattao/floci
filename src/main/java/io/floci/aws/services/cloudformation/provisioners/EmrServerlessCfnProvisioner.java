@@ -176,8 +176,7 @@ public class EmrServerlessCfnProvisioner implements CfnResourceProvisioner {
     private void updateInPlace(StackResource r, ProvisionContext ctx, JsonNode template, PropertyChanges changes,
                                Map<String, String> tags) {
         String id = ctx.priorPhysicalId();
-        Application live = applications.findLive(id).orElseThrow(() -> new AwsException("NotFound",
-                "Resource of type '" + TYPE + "' with identifier '" + id + "' was not found.", 404));
+        Application live = applications.findLive(id).orElseThrow(() -> CfnExceptions.notFound(TYPE, id));
         ObjectNode update = updatedSettings(template, changes);
         ObjectNode snapshot = MAPPER.createObjectNode();
         snapshot.put("applicationId", id);

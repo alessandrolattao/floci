@@ -172,8 +172,7 @@ public class EmrContainersCfnProvisioner implements CfnResourceProvisioner {
 
     /** The virtual cluster {@code id}, failing as the handler's check of it does when it is terminated or gone. */
     private JsonNode liveCluster(String id) {
-        AwsException notFound = new AwsException("NotFound",
-                "Resource of type '" + TYPE + "' with identifier '" + id + "' was not found.", 404);
+        AwsException notFound = CfnExceptions.notFound(TYPE, id);
         JsonNode cluster;
         try {
             cluster = service.describeVirtualCluster(id).path("virtualCluster");
