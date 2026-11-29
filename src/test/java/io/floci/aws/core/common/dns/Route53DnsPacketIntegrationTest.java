@@ -26,6 +26,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.route53.Route53Client;
 
@@ -455,14 +456,22 @@ class Route53DnsPacketIntegrationTest {
     }
 
     /**
-     * With RDS endpoints in their VPC and AWS endpoint spoofing on, an instance's endpoint name answers as RDS serves
-     * it, whatever a public zone holds at that name and whichever order the two sources are listed in.
+     * With RDS endpoints in their VPC, an instance's endpoint name answers as RDS serves it, whatever a public zone
+     * holds at that name and whichever order the two sources are listed in, with AWS endpoint spoofing on, which puts
+     * the name under an emulator suffix, and off. A name of the same zone that RDS does not own keeps the zone's
+     * answer, which under the suffix is Floci's address.
      */
-    @Test
-    void anRdsEndpointServedInItsVpcAnswersAsRdsServesItWhateverAPublicZoneHoldsAtItsName() throws Exception {
-        String zone = UUID.randomUUID().toString().replace("-", "").substring(0, 12) + ".us-east-1.rds.amazonaws.com";
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void anRdsEndpointServedInItsVpcAnswersAsRdsServesItWhateverAPublicZoneHoldsAtItsName(boolean spoofAwsEndpoints)
+            throws Exception {
+        List<String> suffixes = spoofAwsEndpoints ? List.of("amazonaws.com") : List.of();
+        String zone = uniqueName() + ".us-east-1.rds.amazonaws.com";
         String endpoint = "db1." + zone;
-        change(createZone(zone), "CREATE", record(endpoint, "A", 60, "192.0.2.10"));
+        String neighbour = "db2." + zone;
+        String id = createZone(zone);
+        change(id, "CREATE", record(endpoint, "A", 60, "192.0.2.10"));
+        change(id, "CREATE", record(neighbour, "A", 60, "192.0.2.11"));
         assertEquals(List.of("192.0.2.10"), source.resolveAuthoritative(endpoint, 1).orElseThrow().addresses());
         RdsEndpointAddresses endpointAddresses = mock(RdsEndpointAddresses.class);
         when(endpointAddresses.enabled()).thenReturn(true);
@@ -472,13 +481,22 @@ class Route53DnsPacketIntegrationTest {
         List<List<DnsRecordSource>> orders = List.of(List.of(rds, source), List.of(source, rds));
 
         for (List<DnsRecordSource> sources : orders) {
-            byte[] running = queryWithSources(DnsTestQuery.query(endpoint, 1, 0x1234), sources, List.of());
+            byte[] running = queryWithSources(DnsTestQuery.query(endpoint, 1, 0x1234), sources, List.of(), suffixes);
             assertPrivateHeader(running, 0, 1);
             assertRuntimeAddress(running, "10.0.1.20");
+            byte[] other = queryWithSources(DnsTestQuery.query(neighbour, 1, 0x1234), sources, List.of(), suffixes);
+            if (spoofAwsEndpoints) {
+                assertPrivateHeader(other, 0, 1);
+                assertRuntimeAddress(other, "127.0.0.1");
+            } else {
+                assertHeader(other, 0, true, 1, 0);
+                assertRuntimeAddress(other, "192.0.2.11");
+            }
         }
         when(endpointAddresses.addressOf(endpoint)).thenReturn(Optional.empty());
         for (List<DnsRecordSource> sources : orders) {
-            assertPrivateHeader(queryWithSources(DnsTestQuery.query(endpoint, 1, 0x1234), sources, List.of()), 0, 0);
+            assertPrivateHeader(queryWithSources(DnsTestQuery.query(endpoint, 1, 0x1234), sources, List.of(),
+                    suffixes), 0, 0);
         }
     }
 
@@ -642,12 +660,12 @@ class Route53DnsPacketIntegrationTest {
     }
 
     private byte[] queryWithOrigins(byte[] request, List<DnsClientVpcSource> runtimeOrigins) throws Exception {
-        return queryWithSources(request, List.of(source), runtimeOrigins);
+        return queryWithSources(request, List.of(source), runtimeOrigins, List.of("amazonaws.com"));
     }
 
     private byte[] queryWithSources(byte[] request, List<DnsRecordSource> sources,
-                                    List<DnsClientVpcSource> runtimeOrigins) throws Exception {
-        EmbeddedDnsServer dns = new EmbeddedDnsServer(List.of("amazonaws.com"), sources, List.of(), runtimeOrigins);
+                                    List<DnsClientVpcSource> runtimeOrigins, List<String> suffixes) throws Exception {
+        EmbeddedDnsServer dns = new EmbeddedDnsServer(suffixes, sources, List.of(), runtimeOrigins);
         DatagramSocket server = vertx.createDatagramSocket(new DatagramSocketOptions().setIpV6(false));
         DatagramSocket client = vertx.createDatagramSocket(new DatagramSocketOptions().setIpV6(false));
         try {
