@@ -5,19 +5,25 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
+import io.floci.aws.services.ses.SesConfigurationSetService;
 import io.floci.aws.services.ses.SesIdentityService;
 import io.floci.aws.services.ses.SesService;
+import io.floci.aws.services.ses.SesV2Json;
 import io.floci.aws.services.ses.model.ConfigurationSet;
+import io.floci.aws.services.ses.model.DeliveryOptions;
 import io.floci.aws.services.ses.model.Identity;
 import io.floci.aws.services.ses.model.Tag;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,14 +36,23 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
     private static final String DEFAULT_KEY_LENGTH = "RSA_2048_BIT";
     private static final String MANAGED_TAGS_ATTR = "__FlociSesManagedTags";
     private static final String UPDATE_SNAPSHOT_ATTR = "__FlociSesUpdateSnapshot";
+    private static final String CONFIGURATION_SET_SNAPSHOT_ATTR = "__FlociSesConfigurationSetUpdateSnapshot";
+    static final String CONFIGURATION_SET_TAG_KEYS_ATTR = "__FlociSesConfigurationSetTagKeys";
+    private static final String DELIVERY_OPTIONS = "DeliveryOptions";
+    private static final String MAX_DELIVERY_SECONDS = "MaxDeliverySeconds";
+    private static final String TAGS = "Tags";
+    private static final String RESERVED_TAG_KEY_PREFIX = "aws:";
     private static final ObjectMapper MAPPER = new ObjectMapper().findAndRegisterModules();
     private final SesService sesService;
     private final SesIdentityService identityService;
+    private final SesConfigurationSetService configurationSets;
 
     @Inject
-    public SesCfnProvisioner(SesService sesService, SesIdentityService identityService) {
+    public SesCfnProvisioner(SesService sesService, SesIdentityService identityService,
+                             SesConfigurationSetService configurationSets) {
         this.sesService = sesService;
         this.identityService = identityService;
+        this.configurationSets = configurationSets;
     }
 
     @Override
@@ -137,12 +152,22 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
             throw invalid("Properties must be an object.");
         }
         if (resolved != null) {
-            validateKeys(resolved, Set.of("Name"), "Properties");
+            validateKeys(resolved, Set.of("Name", DELIVERY_OPTIONS, TAGS), "Properties");
         }
         String explicitName = optionalText(resolved, "Name");
         if (explicitName != null && explicitName.isBlank()) {
             throw invalid("Name must not be empty.");
         }
+        CfnPropertyTypes.Reader types = new CfnPropertyTypes.Reader(ctx.engine()).checkingSchemaKeywords();
+        // DeliveryOptions before Tags, the order the handler reports their violations in.
+        JsonNode readDeliveryOptions = types.readProperty(CONFIGURATION_SET_TYPE, resolved, DELIVERY_OPTIONS);
+        JsonNode readTags = types.readProperty(CONFIGURATION_SET_TYPE, resolved, TAGS);
+        refuseReservedTagKeys(readTags);
+        types.finish();
+        JsonNode declaredDeliveryOptions = deliveryOptions(readDeliveryOptions);
+        Map<String, String> tags = configurationSetTags(readTags);
+        DeliveryOptions deliveryOptions = declaredDeliveryOptions == null
+                ? null : SesV2Json.parseDeliveryOptions(declaredDeliveryOptions);
         boolean declaredReplacement = ctx.isUpdate()
                 && ctx.changes(CONFIGURATION_SET_TYPE, props).requiresReplacement();
         String name = declaredReplacement && explicitName == null
@@ -159,10 +184,159 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
                 && CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), attributesBefore);
         boolean created = !ctx.reusesPriorEntity(name) || priorStub;
         if (created) {
-            sesService.createConfigurationSet(new ConfigurationSet(name), ctx.region());
+            ConfigurationSet configurationSet = new ConfigurationSet(name);
+            configurationSet.setDeliveryOptions(deliveryOptions);
+            configurationSet.setTags(tagList(tags));
+            try {
+                sesService.createConfigurationSet(configurationSet, ctx.region());
+            } catch (AwsException refusal) {
+                throw sesRefusal(refusal);
+            }
+        } else {
+            boolean setsDeliveryOptions = declaredDeliveryOptions != null
+                    || ctx.droppedProperties(resolved).contains(DELIVERY_OPTIONS);
+            updateConfigurationSetInPlace(resource, ctx, name, setsDeliveryOptions, deliveryOptions, tags);
         }
+        Ec2Tags.recordKeys(resource, CONFIGURATION_SET_TAG_KEYS_ATTR, tags);
         resource.setPhysicalId(name);
         ReplacementCleanup.record(resource, ctx, attributesBefore, replacing);
+    }
+
+    /**
+     * An in-place update: the delivery options, when this template declares them or drops the ones
+     * the previous template declared, then the tags the stack owns, driven to the template while a
+     * tag added outside the stack stays. What they were is recorded first, so a later resource's
+     * failure rolls them back, and a failure of the tags puts both back before it propagates
+     * (measured in eu-west-1, 2026-11-29: every failed update leaves the set's tags as they were). A
+     * set deleted outside the stack fails the update as the handler finds it gone, whatever the update
+     * changes, and its rollback leaves it gone (measured in eu-west-1, 2026-11-29).
+     */
+    private void updateConfigurationSetInPlace(StackResource resource, ProvisionContext ctx, String name,
+                                               boolean setsDeliveryOptions, DeliveryOptions deliveryOptions,
+                                               Map<String, String> tags) {
+        Set<String> owned = Ec2Tags.ownedKeys(resource, CONFIGURATION_SET_TAG_KEYS_ATTR, ctx);
+        Set<String> touched = Ec2Tags.touched(owned, tags);
+        if (!setsDeliveryOptions && touched.isEmpty()) {
+            return;
+        }
+        ConfigurationSet current = configurationSets.find(name, ctx.region())
+                .orElseThrow(() -> CfnExceptions.notFound(CONFIGURATION_SET_TYPE, name));
+        String arn = sesArn("configuration-set/" + name, ctx);
+        ObjectNode snapshot = MAPPER.createObjectNode();
+        snapshot.put("region", ctx.region());
+        snapshot.put("arn", arn);
+        if (setsDeliveryOptions) {
+            snapshot.set(DELIVERY_OPTIONS, MAPPER.valueToTree(current.getDeliveryOptions()));
+            try {
+                sesService.setConfigurationSetDeliveryOptions(name, deliveryOptions, ctx.region());
+            } catch (AwsException refusal) {
+                throw sesRefusal(refusal);
+            }
+        }
+        Ec2Tags.snapshotOwned(snapshot, owned, tags, tagMap(current.getTags()),
+                resource.getAttributes().get(CONFIGURATION_SET_TAG_KEYS_ATTR));
+        resource.getAttributes().put(CONFIGURATION_SET_SNAPSHOT_ATTR, snapshot.toString());
+        CfnRollback.guarded(resource, ctx, false, () -> { }, () -> restoreConfigurationSet(resource), () -> {
+            try {
+                reconcileConfigurationSetTags(arn, ctx.region(), touched, tags);
+            } catch (AwsException refusal) {
+                throw sesRefusal(refusal);
+            }
+        });
+    }
+
+    private void reconcileConfigurationSetTags(String arn, String region, Collection<String> managedKeys,
+                                               Map<String, String> desired) {
+        CfnRollback.reconcileTags(managedKeys, desired, dropped -> sesService.untagResource(arn, region, dropped),
+                added -> sesService.tagResource(arn, region, tagList(added)));
+    }
+
+    /**
+     * A template tag key starting with {@code aws:}, in any case, is refused by CloudFormation itself,
+     * before the resource handler runs, with no handler wrapper (measured in eu-west-1, 2026-11-29:
+     * aws:reserved, AWS:x and Aws:x).
+     */
+    private void refuseReservedTagKeys(JsonNode tags) {
+        if (tags == null) {
+            return;
+        }
+        for (JsonNode tag : tags) {
+            JsonNode key = tag.get("Key");
+            if (key != null && key.isTextual() && key.textValue().regionMatches(true, 0, RESERVED_TAG_KEY_PREFIX, 0,
+                    RESERVED_TAG_KEY_PREFIX.length())) {
+                throw invalid("aws: prefixed tag key names are not allowed for external use.");
+            }
+        }
+    }
+
+    /**
+     * The template's {@code Tags}, as {@code CfnPropertyTypes.Reader} read them, each with its text
+     * {@code Key} and {@code Value}, by key, as the resource handler hands them to SES: a key given
+     * twice takes its last value (measured in eu-west-1, 2026-11-29: Key team as a, then as b, gives
+     * team=b).
+     */
+    private Map<String, String> configurationSetTags(JsonNode read) {
+        Map<String, String> tags = new LinkedHashMap<>();
+        if (read == null) {
+            return tags;
+        }
+        for (JsonNode tag : read) {
+            tags.put(tag.get("Key").textValue(), tag.get("Value").textValue());
+        }
+        return tags;
+    }
+
+    private static List<Tag> tagList(Map<String, String> tags) {
+        return tags.entrySet().stream().map(tag -> new Tag(tag.getKey(), tag.getValue())).toList();
+    }
+
+    private static Map<String, String> tagMap(List<Tag> tags) {
+        Map<String, String> map = new LinkedHashMap<>();
+        tags.forEach(tag -> map.put(tag.key(), tag.value()));
+        return map;
+    }
+
+    /**
+     * The template's {@code DeliveryOptions}, as {@code CfnPropertyTypes.Reader} read them against the
+     * resource schema with number text converted and checked as CloudFormation does, as the resource
+     * handler hands them to SES: a {@code MaxDeliverySeconds} with a fraction cut to its whole seconds
+     * (measured in eu-west-1, 2026-11-29: 450.5 and "450.5" are set as 450).
+     */
+    private ObjectNode deliveryOptions(JsonNode read) {
+        if (!(read instanceof ObjectNode options)) {
+            return null;
+        }
+        JsonNode seconds = options.get(MAX_DELIVERY_SECONDS);
+        if (seconds != null && seconds.isNumber()) {
+            options.put(MAX_DELIVERY_SECONDS, seconds.decimalValue().longValue());
+        }
+        return options;
+    }
+
+    /** A SES refusal as the resource handler reports it: SES's message and the SDK's description of the call. */
+    private static AwsException sesRefusal(AwsException refusal) {
+        return new AwsException(refusal.getErrorCode(), CloudFormationTemplateEngine.sdkV2ErrorMessage(
+                refusal.getMessage(), "SesV2", refusal.getHttpStatus()), refusal.getHttpStatus());
+    }
+
+    /** Puts back the delivery options and the tags an in-place update changed, as they were before it. */
+    private void restoreConfigurationSet(StackResource resource) {
+        JsonNode snapshot = CfnRollback.updateSnapshot(resource, CONFIGURATION_SET_SNAPSHOT_ATTR);
+        if (snapshot == null) {
+            return;
+        }
+        String region = CfnRollback.snapshotText(snapshot, "region");
+        if (snapshot.has(DELIVERY_OPTIONS)) {
+            JsonNode stored = snapshot.get(DELIVERY_OPTIONS);
+            DeliveryOptions previous = stored.isObject() ? MAPPER.convertValue(stored, DeliveryOptions.class) : null;
+            sesService.setConfigurationSetDeliveryOptions(resource.getPhysicalId(), previous, region);
+        }
+        List<String> touched = new ArrayList<>();
+        snapshot.path("touched").forEach(key -> touched.add(key.asText()));
+        reconcileConfigurationSetTags(CfnRollback.snapshotText(snapshot, "arn"), region, touched,
+                CfnRollback.snapshotTags(snapshot));
+        Ec2Tags.restoreRecord(resource, CONFIGURATION_SET_TAG_KEYS_ATTR, snapshot);
+        resource.getAttributes().remove(CONFIGURATION_SET_SNAPSHOT_ATTR);
     }
 
     @Override
@@ -195,7 +369,8 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
                     "SES identity rollback is still pending for " + resource.getPhysicalId(), 500);
         }
         UpdateCleanupResult cleanup = ReplacementCleanup.complete(resource, this::delete);
-        if (!cleanup.applicable() && resource.getAttributes().containsKey(UPDATE_SNAPSHOT_ATTR)) {
+        if (!cleanup.applicable() && (resource.getAttributes().containsKey(UPDATE_SNAPSHOT_ATTR)
+                || resource.getAttributes().containsKey(CONFIGURATION_SET_SNAPSHOT_ATTR))) {
             return new UpdateCleanupResult(true, true, null, 0, null);
         }
         return cleanup;
@@ -215,6 +390,7 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
     public void clearUpdate(StackResource resource) {
         ReplacementCleanup.clear(resource);
         resource.getAttributes().remove(UPDATE_SNAPSHOT_ATTR);
+        resource.getAttributes().remove(CONFIGURATION_SET_SNAPSHOT_ATTR);
     }
 
     @Override
@@ -235,7 +411,9 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
     @Override
     public boolean rollbackUpdate(StackResource resource) {
         if (CONFIGURATION_SET_TYPE.equals(resource.getResourceType())) {
-            ReplacementCleanup.rollback(resource, this::delete);
+            if (!ReplacementCleanup.rollback(resource, this::delete)) {
+                restoreConfigurationSet(resource);
+            }
             return true;
         }
         if (ReplacementCleanup.rollback(resource, this::delete)) {
@@ -334,7 +512,7 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
     }
 
     private void reconcileTags(StackResource resource, String identityName, List<Tag> desired, ProvisionContext ctx) {
-        String arn = identityArn(identityName, ctx.region(), ctx.accountId());
+        String arn = sesArn("identity/" + identityName, ctx);
         List<Tag> current = sesService.listResourceTags(arn, ctx.region());
         List<Tag> previouslyManaged = managedTags(resource, ctx.reusesPriorEntity(identityName), current);
         Map<String, String> desiredByKey = new HashMap<>();
@@ -385,8 +563,9 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
         }
     }
 
-    private String identityArn(String identityName, String region, String accountId) {
-        return AwsArnUtils.Arn.of("ses", region, accountId, "identity/" + identityName).toString();
+    /** The ARN of the SES {@code resource} (its type, a slash and its name) in the stack's Region and account. */
+    private static String sesArn(String resource, ProvisionContext ctx) {
+        return AwsArnUtils.Arn.of("ses", ctx.region(), ctx.accountId(), resource).toString();
     }
 
     private void populateDkimAttributes(StackResource resource, Identity identity) {

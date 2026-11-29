@@ -25,7 +25,7 @@ class RequestShapeModelTest {
               "shapes": {
                 "SendRequest": {"type": "structure", "members": {"To": "Addresses", "Tags": "TagMap", "From": "Address"},
                                 "required": ["To", "From"]},
-                "Addresses": {"type": "list", "member": "Address"},
+                "Addresses": {"type": "list", "member": "Address", "maxItems": 50},
                 "TagMap": {"type": "map", "value": "Address"},
                 "Address": {"type": "string"}
               }
@@ -39,6 +39,8 @@ class RequestShapeModelTest {
         assertEquals(List.of("To", "From"), request.required());
         assertEquals("Address", model.shapes().get("Addresses").element());
         assertTrue(model.shapes().get("Addresses").required().isEmpty());
+        assertEquals(50, model.shapes().get("Addresses").maxItems());
+        assertNull(model.shapes().get("TagMap").maxItems());
         assertEquals("Address", model.shapes().get("TagMap").element());
         Shape scalar = model.shapes().get("Address");
         assertEquals("string", scalar.type());
