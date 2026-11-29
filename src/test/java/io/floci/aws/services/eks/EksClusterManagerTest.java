@@ -54,6 +54,7 @@ import io.floci.aws.services.ec2.model.Instance;
 import io.floci.aws.services.ec2.model.InstanceNetworkInterface;
 import io.floci.aws.services.ec2.model.LaunchTemplateData;
 import io.floci.aws.services.ec2.model.Placement;
+import io.floci.aws.services.ec2.model.Tag;
 import io.floci.aws.services.ec2.net.VpcNetworkManager;
 import io.floci.aws.services.ec2.portforward.Ec2PortForwardManager;
 import io.floci.aws.services.ecr.registry.EcrRegistryManager;
@@ -81,6 +82,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -145,7 +147,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-@ResourceLock(ParallelLocks.PORTS)
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class EksClusterManagerTest {
 
     @Test
@@ -597,9 +599,14 @@ class EksClusterManagerTest {
         assertFalse(manifest.contains("kind: StorageClass"), manifest);
     }
 
+    /**
+     * Auto Mode's capabilities are on together; the node carries the compute-type label unless the cluster turned
+     * compute on after it was created (createdWithAutoMode false), or for one stored before Floci recorded it (empty).
+     */
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void aNodeOfAClusterWithAutoModeLoadBalancingStartsWithoutServiceLb(boolean loadBalancing) {
+    @CsvSource({"true,", "true,true", "true,false", "false,"})
+    void aNodeOfAClusterWithAutoModeLoadBalancingStartsWithoutServiceLb(boolean loadBalancing,
+                                                                        Boolean createdWithAutoMode) {
         EmulatorConfig config = Mockito.mock(EmulatorConfig.class, Mockito.RETURNS_DEEP_STUBS);
         when(config.services().eks().defaultImage()).thenReturn("rancher/k3s:v1.30.0-k3s1");
         ContainerLifecycleManager lifecycleManager = Mockito.mock(ContainerLifecycleManager.class, Mockito.RETURNS_DEEP_STUBS);
@@ -618,6 +625,7 @@ class EksClusterManagerTest {
         network.setElasticLoadBalancing(new ElasticLoadBalancing(loadBalancing));
         cluster.setKubernetesNetworkConfig(network);
         cluster.setComputeConfig(new ComputeConfig(loadBalancing, List.of(), null));
+        cluster.setCreatedWithAutoModeCompute(createdWithAutoMode);
 
         manager.startCluster(cluster);
 
@@ -625,8 +633,8 @@ class EksClusterManagerTest {
         ArgumentCaptor<List<String>> cmd = ArgumentCaptor.forClass(List.class);
         verify(builder).withCmd(cmd.capture());
         assertEquals(loadBalancing, cmd.getValue().contains("--disable=servicelb"));
-        // Auto Mode's capabilities are on together, and its nodes carry the compute-type label.
-        assertEquals(loadBalancing, cmd.getValue().contains("--node-label=" + EksClusterManager.AUTO_COMPUTE_LABEL));
+        assertEquals(loadBalancing && !Boolean.FALSE.equals(createdWithAutoMode),
+                cmd.getValue().contains("--node-label=" + EksClusterManager.AUTO_COMPUTE_LABEL));
         @SuppressWarnings("unchecked")
         ArgumentCaptor<Map<String, String>> labels = ArgumentCaptor.forClass(Map.class);
         verify(builder).withLabels(labels.capture());
@@ -4543,6 +4551,27 @@ class EksClusterManagerTest {
             verify(spyManager, times(2)).execInContainerForResult(anyString(), any(), anyInt());
         }
 
+        /**
+         * A cluster that turned compute on after it was created keeps its node as it was: the running node loses the
+         * label rather than gaining it, and a new node starts without it.
+         */
+        @Test
+        void aNodeOfAClusterThatTurnedComputeOnLaterIsNotLabelled() {
+            EksClusterManager spyManager = Mockito.spy(manager);
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(spyManager)
+                    .execInContainerForResult(anyString(), any(), anyInt());
+            Cluster cluster = cluster();
+            cluster.setComputeConfig(new ComputeConfig(true, List.of(), null));
+            cluster.setCreatedWithAutoModeCompute(false);
+            String node = spyManager.deriveClusterNodePrivateDnsName(cluster);
+
+            spyManager.applyComputeLabel(cluster, "container-1");
+
+            verify(spyManager).execInContainerForResult("container-1", new String[]{"kubectl", "label", "node",
+                    node, "--overwrite", "eks.amazonaws.com/compute-type-"}, 15);
+            verify(spyManager, times(1)).execInContainerForResult(anyString(), any(), anyInt());
+        }
+
         /** With no subnets or security group known, the terms are empty lists on their keys' lines, which k3s parses. */
         @Test
         void aNodeClassWithoutSubnetsOrASecurityGroupHasEmptyTerms() {
@@ -5651,6 +5680,39 @@ class EksClusterManagerTest {
             assertEquals("node", patchCmd[2]);
             assertEquals("i-0123456789abcdef0.ec2.internal", patchCmd[3]);
             assertTrue(patchCmd[7].contains("10.0.1.50") && patchCmd[7].contains("KubeletReady"));
+        }
+
+        /**
+         * As AWS names Auto Mode's nodes: by the instance ID, which the hostname label carries too, the private DNS
+         * name kept as its InternalDNS and Hostname addresses and for DNS.
+         */
+        @Test
+        void anAutoModeInstancesNodeIsNamedByItsInstanceId() throws Exception {
+            Cluster cluster = clusterNamed("auto-cluster", "auto-container");
+            Instance inst = createInstance("i-0auto1234567890ab", "us-east-1a", "t3.medium", "x86_64", "10.0.1.80");
+            inst.setPrivateDnsName("ip-10-0-1-80.ec2.internal");
+            inst.setTags(List.of(new Tag(EksAutoModeCompute.MANAGED_LAUNCH_TAG, EksAutoModeCompute.MANAGED_LAUNCH)));
+            ArgumentCaptor<String[]> commands = ArgumentCaptor.forClass(String[].class);
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(manager)
+                    .execInContainerForResult(eq("auto-container"), commands.capture(), anyInt());
+
+            manager.joinInstance(cluster, inst);
+
+            assertEquals("i-0auto1234567890ab", manager.deriveInstanceNodeName(inst, "us-east-1"));
+            assertEquals("ip-10-0-1-80.ec2.internal", manager.deriveInstanceDnsName(inst, "us-east-1"));
+            String applyScript = commands.getAllValues().getFirst()[2];
+            assertTrue(applyScript.contains("\"name\":\"i-0auto1234567890ab\""), applyScript);
+            assertTrue(applyScript.contains("\"kubernetes.io/hostname\":\"i-0auto1234567890ab\""), applyScript);
+            String[] patch = commands.getAllValues().get(1);
+            assertEquals("i-0auto1234567890ab", patch[3]);
+            assertTrue(patch[7].contains("{\"type\":\"InternalIP\",\"address\":\"10.0.1.80\"},"
+                    + "{\"type\":\"InternalDNS\",\"address\":\"ip-10-0-1-80.ec2.internal\"},"
+                    + "{\"type\":\"Hostname\",\"address\":\"ip-10-0-1-80.ec2.internal\"}"), patch[7]);
+            assertEquals(Optional.of(List.of("10.0.1.80")), manager.resolveIpv4("ip-10-0-1-80.ec2.internal")
+                    .map(DnsAnswer::addresses));
+            // Registration leaves any node under the private DNS name alone: Auto Mode's sweep removes this
+            // instance's, by its provider ID.
+            assertEquals(2, commands.getAllValues().size());
         }
 
         /** As a kubelet does: the node registers with the labels and taints its NodeConfig's kubelet flags name. */

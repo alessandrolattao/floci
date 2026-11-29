@@ -50,8 +50,10 @@ import java.util.Optional;
  * and the tags of a cluster, a snapshot, a parameter group, a subnet group, a snapshot copy grant, a snapshot
  * schedule, an event subscription or an integration; SSM, for the parameter a legacy ARN names, the document of
  * another account an association runs and the tags of a parameter, a document or an association; CloudFront, for the
- * key value store a name names and the tags of any resource it tags; ECS, for the revision a task definition
- * reference resolves to, its default cluster and the tags of a cluster, a task definition, a service, a capacity
+ * key value store a name names and the tags of any resource it tags; Batch, for the job definition revision a reference
+ * resolves to and the tags of a compute environment, a job queue, a job definition or a job; AppSync, for the tags of a
+ * GraphQL API or a custom domain name; Backup, for the tags of a backup vault or a backup plan; ECS, for the revision a
+ * task definition reference resolves to, its default cluster and the tags of a cluster, a task definition, a service, a capacity
  * provider, a task or a container instance; ACM, for the tags of a certificate; Firehose, for the tags of a delivery
  * stream; Cognito, for the tags of a user pool or an identity pool; OpenSearch, for the tags of a domain; Signer, for
  * the tags of a signing profile; Access Analyzer, for the tags of an analyzer; Managed Service for Apache Flink, for
@@ -72,7 +74,8 @@ import java.util.Optional;
  * delivery destinations of a delivery source and the tags of a log group, a destination, a delivery source, a
  * delivery destination or a delivery; Pricing Calculator, for the tags of a workload estimate; Amazon Managed Service
  * for Prometheus, for the tags of a workspace or a rule groups namespace; AWS Config, for the config rule,
- * configuration recorder or conformance pack a name names, whose id it minted); looked up lazily by
+ * configuration recorder or conformance pack a name names, whose id it minted; Transcribe, for the tags of a
+ * transcription job or a vocabulary); looked up lazily by
  * {@code ResourceArnBuilder} and {@code IamConditionContextResolver} through {@code Instance<StoredResourceArns>} for
  * the namespace a request or an ARN is of, so IAM never depends on that service directly.</p>
  *
