@@ -442,6 +442,11 @@ class Route53DnsPacketIntegrationTest {
         change(id, "CREATE", record(zone, "MX", 60, "10 mail.example.com"));
         change(id, "CREATE", record("plain." + zone, "A", 60, "192.0.2.11"));
 
+        byte[] textRequest = DnsTestQuery.query(zone, 16, 0x1234);
+        byte[] text = query(textRequest);
+        assertHeader(text, 0, true, 1, 0);
+        assertArrayEquals(new DnsRecord.Txt("\"floci-measure-20261129\"").data(),
+                Arrays.copyOfRange(text, textRequest.length + 12, text.length));
         byte[] response = query(DnsTestQuery.query(name, type, 0x1234));
         assertPrivateHeader(response, 0, type == 1 ? 1 : 0);
         if (type == 1) {
