@@ -138,8 +138,9 @@ class CloudFormationSesConfigurationSetIntegrationTest {
     @Test
     void deliveryOptionsAreSetOnCreateAndUpdatedInPlaceUntilAnUpdateRemovesThem() {
         String setName = stackName + "-tls";
-        dedicatedIpPool = stackName + "-pool";
-        ses.createDedicatedIpPool(request -> request.poolName(dedicatedIpPool));
+        String pool = stackName + "-pool";
+        ses.createDedicatedIpPool(request -> request.poolName(pool));
+        dedicatedIpPool = pool;
 
         Stack created = CfnStackWaits.createStack(cfn, stackName, configurationSetTemplate("""
                 {"Name": "%s", "DeliveryOptions":
