@@ -217,13 +217,6 @@ class WebhookEventsConfigurationsTest {
                 createRefusal("{\"WebhookEventsConfiguration\":{},\"PartnerEventsConfiguration\":{}}"));
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"AwsServiceEventsConfiguration", "PartnerEventsConfiguration"})
-    void otherVariantsAreNotSupported(String variant) {
-        assertEquals("Only WebhookEventsConfiguration event sources are supported.",
-                createRefusal("{\"" + variant + "\":{}}"));
-    }
-
     @Test
     void authConfigurationMustSetExactlyOneMember() {
         String message = "WebhookEventsConfiguration.AuthConfiguration must set exactly one of "
@@ -517,6 +510,6 @@ class WebhookEventsConfigurationsTest {
 
     private static String updateRefusal(String configurationJson, String storedAuthType) {
         return assertThrows(AwsException.class, () -> WebhookEventsConfigurations.validateForUpdate(
-                json(configurationJson), storedAuthType)).getMessage();
+                json(configurationJson), storedAuthType, "us-east-1", "000000000000")).getMessage();
     }
 }

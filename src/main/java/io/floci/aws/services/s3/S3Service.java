@@ -159,6 +159,63 @@ public class S3Service implements Resettable, ResourceProvider {
     /** Last {@code s3.object.sequencer} handed out, in microseconds since the epoch. */
     private final AtomicLong lastEventSequencer = new AtomicLong();
     private final AtomicLong dataGenerations = new AtomicLong();
+    private final Map<String, Long> scratchWriteLimits = new ConcurrentHashMap<>();
+
+    public void registerScratchWriteLimit(String bucketName, String key, long maxBytes) {
+        if (bucketName != null && key != null && maxBytes >= 0) {
+            scratchWriteLimits.put(bucketName + "\0" + key, maxBytes);
+        }
+    }
+
+    public void clearScratchWriteLimit(String bucketName, String key) {
+        if (bucketName != null && key != null) {
+            scratchWriteLimits.remove(bucketName + "\0" + key);
+        }
+    }
+
+    private Long scratchWriteLimit(String bucketName, String key) {
+        return bucketName == null || key == null ? null : scratchWriteLimits.get(bucketName + "\0" + key);
+    }
+
+    private static AwsException scratchWriteTooLarge(long maxBytes) {
+        return new AwsException("EntityTooLarge",
+                "Your proposed upload exceeds the maximum allowed size of " + maxBytes + " bytes", 400);
+    }
+
+    private static InputStream limitScratchBody(InputStream body, long maxBytes, long reportedLimit) {
+        return new InputStream() {
+            private long readTotal;
+
+            @Override
+            public int read() throws IOException {
+                int value = body.read();
+                if (value != -1) {
+                    readTotal++;
+                    if (readTotal > maxBytes) {
+                        throw scratchWriteTooLarge(reportedLimit);
+                    }
+                }
+                return value;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                int read = body.read(b, off, len);
+                if (read > 0) {
+                    readTotal += read;
+                    if (readTotal > maxBytes) {
+                        throw scratchWriteTooLarge(reportedLimit);
+                    }
+                }
+                return read;
+            }
+
+            @Override
+            public void close() throws IOException {
+                body.close();
+            }
+        };
+    }
 
     record RequestAuthorization(boolean signed, String accessKeyId, String sessionToken) {
         static RequestAuthorization unsigned() {
@@ -864,6 +921,13 @@ public class S3Service implements Resettable, ResourceProvider {
         // A checksum the client sent is stored as sent; otherwise the declared algorithm's, or CRC64NVME.
         ChecksumAlgorithm computed = effectiveOptions.getClientChecksum() != null ? null
                 : declared != null ? declared : ChecksumAlgorithm.CRC64NVME;
+        Long scratchLimit = scratchWriteLimit(bucketName, key);
+        if (scratchLimit != null) {
+            if (declaredSize > scratchLimit) {
+                throw scratchWriteTooLarge(scratchLimit);
+            }
+            body = limitScratchBody(body, scratchLimit, scratchLimit);
+        }
         if (inMemory) {
             VerifiedBody verified = readVerified(body, checksums, "PutObject of " + bucketName + "/" + key,
                     declaredSize, computed);
@@ -3148,6 +3212,13 @@ public class S3Service implements Resettable, ResourceProvider {
         return bucket.getVersioningStatus();
     }
 
+    /** Whether the bucket carries Object Lock, without the 404 GetObjectLockConfiguration answers when it has not. */
+    public boolean isObjectLockEnabled(String bucketName) {
+        return bucketStore.get(bucketName)
+                .map(Bucket::isObjectLockEnabled)
+                .orElse(false);
+    }
+
     /** Captures only the bucket settings CloudFormation can change during an in-place update. */
     public String snapshotBucketConfiguration(String bucketName) {
         Bucket bucket = bucketStore.get(bucketName)
@@ -3164,6 +3235,17 @@ public class S3Service implements Resettable, ResourceProvider {
         snapshot.put("ownershipControlsConfiguration", bucket.getOwnershipControlsConfiguration());
         snapshot.set("tags", objectMapper.valueToTree(bucket.getTags()));
         snapshot.set("notificationConfiguration", objectMapper.valueToTree(bucket.getNotificationConfiguration()));
+        snapshot.put("objectLockEnabled", bucket.isObjectLockEnabled());
+        ObjectLockRetention retention = bucket.getDefaultRetention();
+        if (retention == null) {
+            snapshot.putNull("objectLockDefaultRetention");
+        } else {
+            ObjectNode retentionNode = objectMapper.createObjectNode();
+            retentionNode.put("mode", retention.mode());
+            retentionNode.put("unit", retention.unit());
+            retentionNode.put("value", retention.value());
+            snapshot.set("objectLockDefaultRetention", retentionNode);
+        }
         return snapshot.toString();
     }
 
@@ -3207,7 +3289,32 @@ public class S3Service implements Resettable, ResourceProvider {
         bucket.setOwnershipControlsConfiguration(ownership);
         bucket.setTags(tags);
         bucket.setNotificationConfiguration(notifications);
+        restoreObjectLock(snapshot, bucket);
         bucketStore.put(bucketName, bucket);
+    }
+
+    /**
+     * Restores the Object Lock state the snapshot carries. A snapshot saved before the field existed
+     * leaves the bucket's state as it is, and a retention is read back only when the snapshot carries
+     * a full one.
+     */
+    private void restoreObjectLock(JsonNode snapshot, Bucket bucket) {
+        JsonNode enabled = snapshot.get("objectLockEnabled");
+        if (enabled == null || !enabled.isBoolean()) {
+            return;
+        }
+        bucket.setObjectLockEnabled(enabled.asBoolean());
+        JsonNode retention = snapshot.get("objectLockDefaultRetention");
+        if (retention != null && !retention.isNull()) {
+            String mode = retention.path("mode").asText(null);
+            String unit = retention.path("unit").asText(null);
+            int value = retention.path("value").asInt(0);
+            if (mode != null && unit != null && value > 0) {
+                bucket.setDefaultRetention(new ObjectLockRetention(mode, unit, value));
+            }
+        } else {
+            bucket.setDefaultRetention(null);
+        }
     }
 
     private static String snapshotText(JsonNode snapshot, String field) {
@@ -3390,6 +3497,22 @@ public class S3Service implements Resettable, ResourceProvider {
     public String getBucketRegion(String bucketName) {
         ensureBucketExists(bucketName);
         return resolveBucket(bucketName).map(Bucket::getRegion).orElse(null);
+    }
+
+    /**
+     * The Region the bucket lives in, empty when no bucket of that name resolves. A bucket stored before buckets
+     * recorded their Region is in the default one, as {@code ListBuckets} reports it.
+     */
+    public Optional<String> findBucketRegion(String bucketName) {
+        Optional<Bucket> bucket = resolveBucket(bucketName);
+        if (bucket.isEmpty()) {
+            return Optional.empty();
+        }
+        String region = bucket.get().getRegion();
+        if (region != null && !region.isBlank()) {
+            return Optional.of(region);
+        }
+        return regionResolver == null ? Optional.empty() : Optional.of(regionResolver.getDefaultRegion());
     }
 
     // --- Batch Delete ---
@@ -4915,6 +5038,16 @@ public class S3Service implements Resettable, ResourceProvider {
             // Each upload of a part gets its own storage, so a record and the bytes it describes are
             // published together and never change: a re-upload adds new bytes and drops the old ones.
             String storageId = partNumber + "-" + UUID.randomUUID();
+            Long scratchLimit = scratchWriteLimit(bucket, key);
+            if (scratchLimit != null) {
+                long otherParts = upload.getParts().values().stream()
+                        .filter(part -> part.getPartNumber() != partNumber)
+                        .mapToLong(Part::getSize)
+                        .sum();
+                if (otherParts + data.length > scratchLimit) {
+                    throw scratchWriteTooLarge(scratchLimit);
+                }
+            }
             if (inMemory) {
                 // A re-uploaded part number replaces its earlier part, so that part does not count.
                 long otherParts = upload.getParts().values().stream()
@@ -4959,14 +5092,29 @@ public class S3Service implements Resettable, ResourceProvider {
                    UploadChecksums checksums,
                    String sseCustomerAlgorithm, String sseCustomerKey, String sseCustomerKeyMd5) {
         checksums.requireWellFormedContentMd5();
+        Long scratchLimit = scratchWriteLimit(bucket, key);
+        long[] scratchRemaining = new long[]{-1L};
         ChecksumAlgorithm declared = withMultipartOperationLock(bucket, uploadId, () -> {
             MultipartUpload upload = getMultipartUpload(bucket, key, uploadId);
             if (partNumber < 1 || partNumber > 10000) {
                 throw PartRange.invalidPartNumber(Integer.toString(partNumber));
             }
             validateSseCustomerAccess(upload, sseCustomerAlgorithm, sseCustomerKey, sseCustomerKeyMd5);
+            if (scratchLimit != null) {
+                long otherParts = upload.getParts().values().stream()
+                        .filter(part -> part.getPartNumber() != partNumber)
+                        .mapToLong(Part::getSize)
+                        .sum();
+                if (otherParts > scratchLimit) {
+                    throw scratchWriteTooLarge(scratchLimit);
+                }
+                scratchRemaining[0] = scratchLimit - otherParts;
+            }
             return upload.getChecksumAlgorithm();
         });
+        if (scratchLimit != null) {
+            body = limitScratchBody(body, scratchRemaining[0], scratchLimit);
+        }
         if (inMemory) {
             byte[] data = readVerified(body, checksums, "Multipart upload " + uploadId, -1, null).data();
             return storePart(bucket, key, uploadId, partNumber, data,
@@ -6587,8 +6735,59 @@ public class S3Service implements Resettable, ResourceProvider {
     public void putBucketEncryption(String bucketName, String encryptionXml) {
         Bucket bucket = bucketStore.get(bucketName)
                 .orElseThrow(() -> noSuchBucket());
-        bucket.setEncryptionConfiguration(encryptionXml);
+        bucket.setEncryptionConfiguration(validateEncryptionConfiguration(encryptionXml));
         bucketStore.put(bucketName, bucket);
+    }
+
+    /**
+     * The configuration a bucket stores, as the request sent it. AWS refuses a body that is not
+     * well-formed XML, holds no {@code Rule}, or whose {@code ApplyServerSideEncryptionByDefault}
+     * lacks the required {@code SSEAlgorithm} enum or names an algorithm S3 does not serve with
+     * {@code MalformedXML}, and one that pairs a {@code KMSMasterKeyID} with another algorithm or
+     * carries a KMS key id with a control character with {@code InvalidArgument}. Storing a
+     * refused body would not only diverge from
+     * AWS: a key id with a line break written into a response header makes every later read of the
+     * bucket fail. A {@code Rule} without {@code ApplyServerSideEncryptionByDefault} stays valid,
+     * as the Blocking SSE-C examples in the S3 User Guide send, and a second {@code Rule} is
+     * refused, as AWS turns a multi-rule body down.
+     */
+    private static String validateEncryptionConfiguration(String encryptionXml) {
+        XmlParser.XmlElement root = XmlParser.parseDocumentElementTree(encryptionXml);
+        XmlParser.XmlElement rule = root == null ? null : root.child("Rule");
+        if (rule == null || root.count("Rule") != 1) {
+            throw new AwsException("MalformedXML",
+                    "The XML you provided was not well-formed or did not validate against our published schema",
+                    400);
+        }
+        XmlParser.XmlElement byDefault = rule.child("ApplyServerSideEncryptionByDefault");
+        if (byDefault == null) {
+            return encryptionXml;
+        }
+        XmlParser.XmlElement algorithm = byDefault.child("SSEAlgorithm");
+        String value = algorithm == null ? null : algorithm.text();
+        if (value == null || !SUPPORTED_SERVER_SIDE_ENCRYPTION_VALUES.contains(value)) {
+            throw new AwsException("MalformedXML", S3_XML_SCHEMA_ERROR, 400);
+        }
+        XmlParser.XmlElement key = byDefault.child("KMSMasterKeyID");
+        if (key == null) {
+            return encryptionXml;
+        }
+        String keyId = key.text();
+        if (!"aws:kms".equals(value) && !"aws:kms:dsse".equals(value)) {
+            throw new AwsException("InvalidArgument",
+                    "a KMSMasterKeyID is not applicable if the default sse algorithm is not aws:kms"
+                            + " or aws:kms:dsse", 400,
+                    Map.of("ArgumentName", "ApplyServerSideEncryptionByDefault"));
+        }
+        if (hasControlCharacter(keyId)) {
+            throw new AwsException("InvalidArgument",
+                    "The KMSMasterKeyID you provided does not use valid characters", 400);
+        }
+        return encryptionXml;
+    }
+
+    private static boolean hasControlCharacter(String value) {
+        return value.chars().anyMatch(character -> character < 0x20 || character == 0x7f);
     }
 
     public void deleteBucketEncryption(String bucketName) {

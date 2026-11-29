@@ -9,6 +9,8 @@ import io.floci.aws.services.cloudwatch.metrics.OtlpMetricsController;
 import io.floci.aws.services.iam.AccessDeniedMessages;
 import io.floci.aws.services.iam.AccessDeniedMessages.PolicyType;
 import io.floci.aws.services.iam.IamActionRegistry;
+import io.floci.aws.services.iam.IamAuthorizedActions;
+import io.floci.aws.services.iam.IamAuthorizedActions.Companion;
 import io.floci.aws.services.iam.IamCloudTrailEvents;
 import io.floci.aws.services.iam.IamPolicyEvaluator;
 import io.floci.aws.services.iam.IamPolicyEvaluator.Decision;
@@ -25,7 +27,6 @@ import io.floci.aws.services.iam.ResourcePolicyProvider;
 import io.floci.aws.services.iam.ResourcePolicyProviders;
 import io.floci.aws.services.iam.ScpProvider;
 import io.floci.aws.services.iam.model.CallerContext;
-import io.floci.aws.services.iam.model.IamRole;
 import io.floci.aws.services.s3.S3ObjectActions;
 import io.floci.aws.services.s3.S3ScratchSpace;
 import io.floci.aws.services.s3.S3Service;
@@ -404,7 +405,7 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
             return;
         }
         // Normalise signing aliases (s3express → s3) before anything keyed by scope runs:
-        // action rules, ARN building and condition keys all match the canonical name, so an
+        // action routes, ARN building and condition keys all match the canonical name, so an
         // alias would resolve to no action and be allowed through without any policy check.
         String claimedScope = catalog.canonicalCredentialScope(rawScope);
         ResolvedOperation resolvedOperation = operationResolver.resolve(auth, claimedScope, ctx, resourceInfo);
@@ -423,7 +424,7 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
                 return;
             }
             if (!isRpcCall(ctx)) {
-                return; // REST route no rule maps → ALLOW, as an unsigned REST request is
+                return; // REST route that maps no action → ALLOW, as an unsigned REST request is
             }
         }
 
@@ -587,6 +588,8 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
             conditionContext = conditionContext == null ? new HashMap<>() : new HashMap<>(conditionContext);
             callerArns.get().putPrincipalKeys(conditionContext);
         }
+        List<Companion> companions = IamAuthorizedActions.companions(resolvedOperation.operation());
+        conditionContext = withCarriedValues(companions, action, ctx, conditionContext);
         // Internal transfers bypass customer policies only for a registered session scope in a tagged bucket.
         if (isScratchTransfer(ctx, credentialScope, action, resources, akid, callerArns.orElse(null))) {
             return;
@@ -596,11 +599,13 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
         Optional<TagOnCreate.Tagging> tagOnCreate = TagOnCreate.of(resolvedOperation.operation(), ctx);
         List<Map<String, List<String>>> requestTags = tagOnCreate.filter(TagOnCreate.Tagging::requestTags)
                 .map(TagOnCreate::requestTagContexts).orElse(List.of());
-        List<Map<String, List<String>>> targetContexts = withRequestTags(conditionContext, requestTags);
+        List<Map<String, List<String>>> targetContexts = IamConditionContextResolver.withRequestTags(conditionContext,
+                requestTags);
         for (Map<String, List<String>> target : remainingTargets) {
             Map<String, List<String>> targetContext = new HashMap<>(target);
             callerArns.ifPresent(arns -> arns.putPrincipalKeys(targetContext));
-            targetContexts.addAll(withRequestTags(targetContext, requestTags));
+            targetContexts.addAll(IamConditionContextResolver.withRequestTags(
+                    withCarriedValues(companions, action, ctx, targetContext), requestTags));
         }
 
         RequestPrincipal principal = RequestPrincipal.caller(callerArns.orElse(null));
@@ -645,6 +650,31 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
                 action, resolvedOperation.operation(), tagOnCreate.get(), credentialScope, resources, region,
                 accountId, akid)) {
             return;
+        }
+        // An operation setting a value needs the action the generated table gives it for that as well, on the
+        // resources the operation is checked on and with its keys: an AssumeRole passing a SourceIdentity, or made
+        // by a session carrying one, needs sts:SetSourceIdentity, since "to specify a source identity, principals
+        // (IAM users and roles) must have permissions to sts:SetSourceIdentity", and when chaining it is "required in
+        // both the permissions policy of the principal who is assuming the role and in the role trust policy".
+        // A caller that is itself a role session needs it of its own permissions as well, a trust policy naming its
+        // role not standing in for them, when the table says so (Companion#callerPolicyWhenChained).
+        boolean roleSession = callerArns.map(arns -> CallerArns.TYPE_ASSUMED_ROLE.equals(arns.principalType()))
+                .orElse(false);
+        for (Companion companion : companions) {
+            if (companion.member() == null) {
+                continue;
+            }
+            boolean sets = IamConditionContextResolver.namesMember(ctx, companion.member())
+                    || (conditionContext != null && conditionContext.containsKey(companion.carried()));
+            if (sets && roleSession && companion.callerPolicyWhenChained()
+                    && abortIfOwnPolicyDenies(ctx, caller, companion.action(), credentialScope, resources,
+                    targetContexts, akid)) {
+                return;
+            }
+            if (sets && abortIfDenied(ctx, caller, principal, companion.action(), action, credentialScope, resources,
+                    targetContexts, region, accountId, akid)) {
+                return;
+            }
         }
 
         // Tagged group creation requires either tagging permission, using the same resolved
@@ -1068,24 +1098,6 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
     }
 
     /**
-     * The context once for each set of tags the request carries, with that set's keys where the context has
-     * none of its own, so each resource's tags are checked apart; the context alone when it carries none.
-     */
-    private static List<Map<String, List<String>>> withRequestTags(Map<String, List<String>> context,
-                                                                  List<Map<String, List<String>>> requestTags) {
-        List<Map<String, List<String>>> contexts = new ArrayList<>();
-        if (requestTags.isEmpty()) {
-            contexts.add(context);
-        }
-        for (Map<String, List<String>> tags : requestTags) {
-            Map<String, List<String>> withTags = context == null ? new HashMap<>() : new HashMap<>(context);
-            tags.forEach(withTags::putIfAbsent);
-            contexts.add(withTags);
-        }
-        return contexts;
-    }
-
-    /**
      * A request that tags what it creates also needs the service's tagging action (see {@link TagOnCreate}),
      * checked as the caller for each set of tags, under any spelling a handler might read: on the resource a
      * tag specification names, else on the resource a create makes, under a parent its action acts on or of the type
@@ -1118,85 +1130,11 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
 
     /** What {@link PassedRoles} looks up, in the request's account and Region. */
     private PassedRoles.Lookups lookupsFor(String accountId, String region) {
-        return new PassedRoles.Lookups() {
-            @Override
-            public List<String> instanceProfileRoleArns(String profileName, String profileArn) {
-                return IamEnforcementFilter.this.instanceProfileRoleArns(accountId, profileName, profileArn);
-            }
-
-            @Override
-            public List<String> taskDefinitionRoles(String reference) {
-                List<String> roles = new ArrayList<>();
-                for (PassedRoleLookup lookup : roleLookups()) {
-                    roles.addAll(lookup.taskDefinitionRoles(reference, region));
-                }
-                return roles;
-            }
-
-            @Override
-            public Optional<String> stackSetPermissionModel(String stackSetName) {
-                return firstFound(lookup -> lookup.stackSetPermissionModel(stackSetName));
-            }
-
-            @Override
-            public Optional<String> launchTemplateInstanceProfile(String templateId, String templateName,
-                                                                  String version) {
-                return firstFound(lookup -> lookup.launchTemplateInstanceProfile(templateId, templateName, version,
-                        region));
-            }
-
-            @Override
-            public Optional<String> launchConfigurationInstanceProfile(String instanceId) {
-                return firstFound(lookup -> lookup.launchConfigurationInstanceProfile(instanceId, region));
-            }
-
-            @Override
-            public Optional<String> instanceRefreshInstanceProfile(String groupName, String templateId,
-                                                                   String templateName, String version) {
-                return firstFound(lookup -> lookup.instanceRefreshInstanceProfile(groupName, templateId, templateName,
-                        version, region));
-            }
-
-            @Override
-            public String roleArn(String roleName) {
-                return AwsArnUtils.Arn.global(requestPartition(), "iam", accountId, "role/" + roleName).toString();
-            }
-
-            @Override
-            public Optional<String> heldRoleArn(String roleName) {
-                return iamService.findRole(accountId, roleName).map(IamRole::getArn);
-            }
-
-            @Override
-            public Optional<String> serviceCatalogConstraintType(String constraintId) {
-                return firstFound(lookup -> lookup.serviceCatalogConstraintType(constraintId));
-            }
-        };
+        return new PassedRoleLookups(iamService, roleLookups()).in(requestPartition(), accountId, region);
     }
 
     private Iterable<PassedRoleLookup> roleLookups() {
         return passedRoleLookups == null || passedRoleLookups.isUnsatisfied() ? List.of() : passedRoleLookups;
-    }
-
-    /** The first answer a {@link PassedRoleLookup} gives, each answering only for what its service owns. */
-    private Optional<String> firstFound(Function<PassedRoleLookup, Optional<String>> question) {
-        for (PassedRoleLookup lookup : roleLookups()) {
-            Optional<String> answer = question.apply(lookup);
-            if (answer.isPresent()) {
-                return answer;
-            }
-        }
-        return Optional.empty();
-    }
-
-    /** The ARNs of the roles the instance profile, named by {@code name} or {@code arn}, holds. */
-    private List<String> instanceProfileRoleArns(String accountId, String name, String arn) {
-        return IamService.instanceProfileNamed(iamService, accountId, arn != null ? arn : name)
-                .map(profile -> profile.getRoleNames().stream()
-                        .flatMap(roleName -> iamService.findRole(accountId, roleName).stream())
-                        .map(IamRole::getArn)
-                        .toList())
-                .orElse(List.of());
     }
 
     /**
@@ -1209,6 +1147,48 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
                                   String region, String accountId, String akid) {
         return abortIfDenied(ctx, caller, principal, action, action, credentialScope, resources, targetContexts,
                 region, accountId, akid);
+    }
+
+    /**
+     * Checks {@code action} against the caller's own policies alone, its identity-based policies with its boundary,
+     * session policy and SCPs, no resource's policy granting it, on each resource with each context. Returns true when
+     * the request was aborted.
+     */
+    private boolean abortIfOwnPolicyDenies(ContainerRequestContext ctx, CallerContext caller, String action,
+                                           String credentialScope, List<String> resources,
+                                           List<Map<String, List<String>>> targetContexts, String akid) {
+        for (String resource : resources) {
+            for (Map<String, List<String>> context : targetContexts) {
+                if (evaluator.evaluate(caller, null, action, resource, context) == Decision.DENY) {
+                    LOG.infov("IAM enforcement DENY: akid={0} action={1} resource={2}", akid, action, resource);
+                    ctx.abortWith(accessDeniedForRequest(action, credentialScope, ctx, resource));
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@code context} with each value the caller carries that the operation's request would set, where the request
+     * does not set it: a chained AssumeRole's source identity is its {@code sts:SourceIdentity} as well as the
+     * caller's {@code aws:SourceIdentity}, "both the aws:SourceIdentity and sts:SourceIdentity keys are present in
+     * the request context".
+     */
+    private static Map<String, List<String>> withCarriedValues(List<Companion> companions, String action,
+                                                               ContainerRequestContext ctx,
+                                                               Map<String, List<String>> context) {
+        Map<String, List<String>> carried = context;
+        for (Companion companion : companions) {
+            List<String> value = carried == null || companion.member() == null ? null
+                    : carried.get(companion.carried());
+            if (value != null && !value.isEmpty()
+                    && !IamConditionContextResolver.namesMember(ctx, companion.member())) {
+                carried = IamConditionContextResolver.withCarriedMember(carried, action, companion.member(),
+                        value.getFirst());
+            }
+        }
+        return carried;
     }
 
     /**
@@ -1957,7 +1937,7 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
         }
         boolean restXml = catalog.byCredentialScope(credentialScope)
                 .filter(descriptor -> descriptor.supportsProtocol(ServiceProtocol.REST_XML)).isPresent();
-        return accessDeniedResponse(action, credentialScope, ctx.getMediaType(), resourceArn, protocol, restXml);
+        return accessDeniedResponse(action, credentialScope, ResteasyRequests.mediaType(ctx), resourceArn, protocol, restXml);
     }
 
     private static String accessDeniedMessage(String action) {

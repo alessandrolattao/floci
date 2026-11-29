@@ -14,7 +14,10 @@ import io.floci.aws.core.common.AwsJsonTimestamp;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.RequestConstraintCheck;
+import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.common.Resettable;
+import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.eventbridgev2.model.EventBusV2;
@@ -30,8 +33,11 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
@@ -41,6 +47,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -74,6 +81,7 @@ public class EventBridgeV2Service implements Resettable {
     private static final String ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
     static final int ID_LENGTH = 25;
     private static final int MAX_TAGS = 200;
+    private static final int MAX_STORED_TAGS = 50;
     private static final int MAX_ENTRIES = 100;
     static final int MAX_LIST_RESULTS = 100;
     private static final List<String> UPDATABLE_SETTINGS = List.of("Description", "State", "FilterConfiguration",
@@ -89,6 +97,7 @@ public class EventBridgeV2Service implements Resettable {
     private final boolean enabled;
     private final SecureRandom random = new SecureRandom();
     private final ConcurrentMap<String, OrderedDeliveries> deliveriesByBus = new ConcurrentHashMap<>();
+    private final WebhookDeduplication serviceEventDeduplication;
 
     @Inject
     public EventBridgeV2Service(StorageFactory storageFactory, RegionResolver regionResolver,
@@ -112,6 +121,7 @@ public class EventBridgeV2Service implements Resettable {
         this.eventSources = eventSources;
         this.clock = clock;
         this.enabled = enabled;
+        this.serviceEventDeduplication = new WebhookDeduplication(clock);
     }
 
     /** Whether {@code floci.services.eventbridgev2.enabled} turns the service off. */
@@ -133,8 +143,12 @@ public class EventBridgeV2Service implements Resettable {
         Map<String, String> tags = readTags(request.get("Tags"));
         String clientToken = optionalClientToken(request);
         String createRequest = withoutClientToken(request);
+        refuseReservedTagKeys(tags.keySet());
 
-        Optional<EventBusV2> retried = retried(() -> buses.scan(key -> key.startsWith(region + "::")), clientToken,
+        List<EventBusV2> inRegion = clientToken == null ? List.of() : buses.scan(key -> key.startsWith(region + "::"));
+        requireTagLimitBeforeMismatch(inRegion, clientToken, EventBusV2::getClientToken, EventBusV2::getName, name,
+                tags.size());
+        Optional<EventBusV2> retried = retried(() -> inRegion, clientToken,
                 createRequest, EventBusV2::getClientToken, EventBusV2::getCreateRequest,
                 () -> idempotentMismatch(clientToken));
         if (retried.isPresent()) {
@@ -144,6 +158,7 @@ public class EventBridgeV2Service implements Resettable {
         if (buses.get(key).isPresent()) {
             throw new AwsException("ResourceAlreadyExistsException", "Event bus " + name + " already exists.", 409);
         }
+        requireStoredTagLimit(tags.size());
 
         Instant now = clock.instant();
         EventBusV2 bus = new EventBusV2();
@@ -172,6 +187,8 @@ public class EventBridgeV2Service implements Resettable {
         String kmsKeyIdentifier = optionalKmsKeyIdentifier(request);
         Integer retentionPeriodInDays = optionalRetentionPeriodInDays(request);
         Map<String, String> tags = readTags(request.get("Tags"));
+        refuseReservedTagKeys(tags.keySet());
+        requireStoredTagLimit(tags.size());
         bus.setDescription(description);
         bus.setKmsKeyIdentifier(kmsKeyIdentifier);
         bus.setRetentionPeriodInDays(retentionPeriodInDays);
@@ -227,6 +244,7 @@ public class EventBridgeV2Service implements Resettable {
         }
         buses.delete(storageKey(region, bus.getName()));
         deliveriesByBus.remove(bus.getArn());
+        serviceEventDeduplication.forget(bus.getArn());
     }
 
     /**
@@ -257,13 +275,19 @@ public class EventBridgeV2Service implements Resettable {
     public synchronized SubscriberV2 createSubscriber(JsonNode request, String region) {
         String name = requireName(request);
         String eventBusArn = requireText(request, "EventBusArn");
+        Map<String, String> tags = readTags(request.get("Tags"));
+        String clientToken = optionalClientToken(request);
+        refuseReservedTagKeys(tags.keySet());
         JsonNode filterConfiguration = optionalStructure(request, "FilterConfiguration");
         if (filterConfiguration != null) {
             SubscriberFilters.validate(filterConfiguration);
         }
-        String clientToken = optionalClientToken(request);
         String createRequest = withoutClientToken(request);
-        Optional<SubscriberV2> retried = retried(() -> subscribers.scan(key -> key.startsWith(region + "::")),
+        List<SubscriberV2> inRegion = clientToken == null ? List.of()
+                : subscribers.scan(key -> key.startsWith(region + "::"));
+        requireTagLimitBeforeMismatch(inRegion, clientToken, SubscriberV2::getClientToken, SubscriberV2::getName,
+                name, tags.size());
+        Optional<SubscriberV2> retried = retried(() -> inRegion,
                 clientToken, createRequest, SubscriberV2::getClientToken, SubscriberV2::getCreateRequest,
                 () -> idempotentMismatch(clientToken));
         if (retried.isPresent()) {
@@ -286,6 +310,7 @@ public class EventBridgeV2Service implements Resettable {
                 "LATEST"));
         subscriber.setPointInTimeConfiguration(pointInTimeConfiguration(request, subscriber.getStartingPosition()));
         applySettings(subscriber, request, filterConfiguration);
+        requireStoredTagLimit(tags.size());
         subscriber.setCreationTime(now);
         subscriber.setLastModifiedTime(now);
         subscriber.setClientToken(clientToken);
@@ -301,6 +326,9 @@ public class EventBridgeV2Service implements Resettable {
      */
     public synchronized SubscriberV2 replaceSubscriberSettings(String subscriberArn, JsonNode request, String region) {
         SubscriberV2 subscriber = requireSubscriber(subscriberArn, region);
+        Map<String, String> tags = readTags(request.get("Tags"));
+        refuseReservedTagKeys(tags.keySet());
+        requireStoredTagLimit(tags.size());
         return changeSettings(subscriber, request, region);
     }
 
@@ -401,22 +429,160 @@ public class EventBridgeV2Service implements Resettable {
     }
 
     public Optional<SubscriberV2> findSubscriber(String subscriberArn, String region) {
-        return subscribers.scan(key -> key.startsWith(region + "::")).stream()
+        return findSubscriber(subscriberArn, region, subscribers.accountId());
+    }
+
+    private Optional<SubscriberV2> findSubscriber(String subscriberArn, String region, String accountId) {
+        return subscribers.scanForAccount(accountId, key -> key.startsWith(region + "::")).stream()
                 .filter(subscriber -> subscriber.getArn().equals(subscriberArn))
                 .findFirst();
     }
 
     public Optional<EventBusV2> findEventBus(String eventBusArn, String region) {
+        return findEventBus(eventBusArn, region, buses.accountId());
+    }
+
+    private Optional<EventBusV2> findEventBus(String eventBusArn, String region, String accountId) {
         return Optional.ofNullable(busName(eventBusArn))
-                .flatMap(name -> buses.get(storageKey(region, name)))
+                .flatMap(name -> buses.getForAccount(accountId, storageKey(region, name)))
                 .filter(bus -> bus.getArn().equals(eventBusArn));
+    }
+
+    /** The tags of the bus, subscriber or event source the exact ARN names, in the account and Region it names. */
+    public Map<String, String> storedTags(String resourceArn) {
+        if (!AwsArnUtils.isArnFor(resourceArn, "events")) {
+            return Map.of();
+        }
+        return taggable(resourceArn).map(found -> new LinkedHashMap<>(found.tags())).orElseGet(LinkedHashMap::new);
+    }
+
+    /** Adds the tags {@code Tags} gives to the bus, subscriber or event source {@code ResourceArn} names. */
+    public synchronized void tagResource(JsonNode request, String region) {
+        EventBridgeV2RequestShapes.check("TagResource", request);
+        JsonNode tags = request.get("Tags");
+        List<String> keys = new ArrayList<>(tags.size());
+        tags.fieldNames().forEachRemaining(keys::add);
+        Taggable resource = findTaggable(request, region, keys, "tagged");
+        if (tags.size() > MAX_TAGS) {
+            throw SmithyValidationErrors.exception("InvalidInputException", "Value '"
+                    + RequestConstraintCheck.hashOrderedMapText(tags)
+                    + "' at 'addedTags' failed to satisfy constraint: Member must have length less than or equal to "
+                    + MAX_TAGS);
+        }
+        Map<String, String> merged = new LinkedHashMap<>(resource.tags());
+        tags.properties().forEach(tag -> merged.put(tag.getKey(), tag.getValue().textValue()));
+        requireStoredTagLimit(merged.size());
+        resource.store().accept(merged);
+    }
+
+    /** Removes the tags {@code TagKeys} lists from the bus, subscriber or event source {@code ResourceArn} names. */
+    public synchronized void untagResource(JsonNode request, String region) {
+        EventBridgeV2RequestShapes.check("UntagResource", request);
+        List<String> keys = new ArrayList<>(request.get("TagKeys").size());
+        request.get("TagKeys").forEach(key -> keys.add(key.textValue()));
+        Taggable resource = findTaggable(request, region, keys, "untagged");
+        if (keys.size() > MAX_TAGS) {
+            throw SmithyValidationErrors.exception("InvalidInputException", "Value '" + keys
+                    + "' at 'removedTagKeys' failed to satisfy constraint: Member must have length less than or equal to "
+                    + MAX_TAGS);
+        }
+        Map<String, String> remaining = new LinkedHashMap<>(resource.tags());
+        remaining.keySet().removeAll(keys);
+        resource.store().accept(remaining);
+    }
+
+    /** The tags of the resource {@code ResourceArn} names, in the order AWS answers in. */
+    public Map<String, String> listTagsForResource(JsonNode request, String region) {
+        EventBridgeV2RequestShapes.check("ListTagsForResource", request);
+        Map<String, String> stored = findTaggable(request, region, List.of(), null).tags();
+        // AWS answers a copy of a HashMap filled in key order.
+        Map<String, String> filled = new HashMap<>();
+        stored.keySet().stream().sorted().forEach(key -> filled.put(key, stored.get(key)));
+        return new HashMap<>(filled);
+    }
+
+    private record Taggable(Map<String, String> tags, boolean revoked, Consumer<Map<String, String>> store) {
+    }
+
+    /** {@code revokedVerb} is null for a read, which a revoked resource allows. */
+    private Taggable findTaggable(JsonNode request, String region, List<String> keys, String revokedVerb) {
+        String arn = request.get("ResourceArn").textValue();
+        eventSources.requireEndpointRegion(arn, region, "ResourceArn");
+        refuseReservedTagKeys(keys);
+        eventSources.requireOwnAccount(arn);
+        Taggable resource = taggable(arn).orElseThrow(() -> taggableNotFound(arn, region));
+        if (resource.revoked() && revokedVerb != null) {
+            throw new AwsException("InvalidStateException", "Resource is revoked and cannot be " + revokedVerb, 409);
+        }
+        return resource;
+    }
+
+    static void refuseReservedTagKeys(Collection<String> keys) {
+        if (keys.stream().anyMatch(key -> key.toLowerCase(Locale.ROOT).startsWith("aws:"))) {
+            throw new AwsException("AccessDeniedException",
+                    "Not authorized to set or remove tag keys with the reserved 'aws:' prefix", 403);
+        }
+    }
+
+    static void requireStoredTagLimit(int count) {
+        if (count > MAX_STORED_TAGS) {
+            throw new AwsException("LimitExceededException",
+                    "The maximum number of tags for this resource was exceeded.", 400);
+        }
+    }
+
+    /** AWS answers the tag limit, not the mismatch, for a ClientToken an earlier create used for another name. */
+    private static <T> void requireTagLimitBeforeMismatch(List<T> candidates, String clientToken,
+                                                          Function<T, String> tokenOf, Function<T, String> nameOf,
+                                                          String name, int tagCount) {
+        if (clientToken != null && candidates.stream().anyMatch(
+                candidate -> clientToken.equals(tokenOf.apply(candidate)) && !name.equals(nameOf.apply(candidate)))) {
+            requireStoredTagLimit(tagCount);
+        }
+    }
+
+    /** The bus, subscriber or event source the exact ARN names, in the account and Region the ARN names. */
+    private Optional<Taggable> taggable(String resourceArn) {
+        AwsArnUtils.Arn arn = AwsArnUtils.parse(resourceArn);
+        String region = arn.region();
+        String account = arn.accountId();
+        return switch (arn.resource().split("/")[0]) {
+            case "event-busv2" -> findEventBus(resourceArn, region, account).map(bus -> new Taggable(bus.getTags(),
+                    false, tags -> {
+                        EventBusV2 changed = copyOf(bus);
+                        changed.setTags(tags);
+                        buses.putForAccount(account, storageKey(region, bus.getName()), changed);
+                    }));
+            case "subscriber" -> findSubscriber(resourceArn, region, account).map(subscriber -> new Taggable(
+                    subscriber.getTags(), subscriber.isRevoked(), tags -> {
+                        SubscriberV2 changed = copyOf(subscriber);
+                        changed.setTags(tags);
+                        subscribers.putForAccount(account, keyOf(subscriber, region, account), changed);
+                    }));
+            case "event-sourcev2" -> eventSources.lookup(resourceArn, region, account).map(source -> new Taggable(
+                    source.getTags(), source.isRevoked(), tags -> eventSources.storeTags(source, tags, region,
+                    account)));
+            default -> Optional.empty();
+        };
+    }
+
+    /** What AWS answers for an ARN {@link #taggable} finds nothing under, which depends on the resource kind. */
+    private AwsException taggableNotFound(String arn, String region) {
+        return switch (AwsArnUtils.parse(arn).resource().split("/")[0]) {
+            case "event-busv2" -> buses.get(storageKey(region, busName(arn))).isPresent()
+                    ? EventBridgeV2EventSources.busNotFound(busName(arn)) : EventBridgeV2EventSources.busMissing();
+            case "subscriber" -> new AwsException("ResourceNotFoundException", "Subscriber not found: " + arn, 404);
+            default -> EventBridgeV2EventSources.notFound(arn);
+        };
     }
 
     // ──────────────────────────── Event sources ────────────────────────────
 
     public EventSourceV2 createEventSource(JsonNode request, String region) {
         EventSourceV2 source = storeEventSource(request, region);
-        eventSources.coverWebhookHosts(region);
+        if (source.getWebhookHostId() != null) {
+            eventSources.coverWebhookHosts(region);
+        }
         return source;
     }
 
@@ -426,16 +592,22 @@ public class EventBridgeV2Service implements Resettable {
 
     public EventSourceV2 describeEventSource(JsonNode request, String region) {
         EventSourceV2 source = findEventSource(request, region);
-        eventSources.coverWebhookHosts(region);
+        if (source.getWebhookHostId() != null) {
+            eventSources.coverWebhookHosts(region);
+        }
         return source;
     }
 
     private synchronized EventSourceV2 findEventSource(JsonNode request, String region) {
-        return eventSources.describe(request, region);
+        EventSourceV2 source = eventSources.describe(request, region);
+        if ("CREATE_FAILED".equals(source.getState()) && findEventBus(source.getEventBusArn(), region).isEmpty()) {
+            throw EventBridgeV2EventSources.busMissing();
+        }
+        return source;
     }
 
     public synchronized EventSourceV2 updateEventSource(JsonNode request, String region) {
-        return eventSources.update(request, region);
+        return eventSources.update(request, region, name -> buses.get(storageKey(region, name)));
     }
 
     public synchronized String rotateWebhookCredentials(JsonNode request, String region) {
@@ -480,6 +652,23 @@ public class EventBridgeV2Service implements Resettable {
         revoked.setRevoked(true);
         revoked.setLastModifiedTime(clock.instant());
         subscribers.put(keyOf(subscriber, region), revoked);
+    }
+
+    private static EventBusV2 copyOf(EventBusV2 bus) {
+        EventBusV2 copy = new EventBusV2();
+        copy.setName(bus.getName());
+        copy.setArn(bus.getArn());
+        copy.setDescription(bus.getDescription());
+        copy.setKmsKeyIdentifier(bus.getKmsKeyIdentifier());
+        copy.setRetentionPeriodInDays(bus.getRetentionPeriodInDays());
+        copy.setState(bus.getState());
+        copy.setCreationTime(bus.getCreationTime());
+        copy.setLastModifiedTime(bus.getLastModifiedTime());
+        copy.setTags(bus.getTags());
+        copy.setClientToken(bus.getClientToken());
+        copy.setCreateRequest(bus.getCreateRequest());
+        copy.setSequenceNumber(bus.getSequenceNumber());
+        return copy;
     }
 
     private static SubscriberV2 copyOf(SubscriberV2 subscriber) {
@@ -586,6 +775,55 @@ public class EventBridgeV2Service implements Resettable {
         return event;
     }
 
+    /**
+     * Accepts an event that an AWS service sent to the default bus and that the managed rule of the event source
+     * {@code ruleArn} names forwards here. A source that is gone or revoked takes nothing, and a bus takes one event per
+     * event id, as AWS delivered one when several sources of a service shared a bus.
+     */
+    public void forwardServiceEvent(String eventBusArn, String ruleArn, String eventJson) {
+        AwsArnUtils.Arn bus = AwsArnUtils.parse(eventBusArn);
+        RequestScopes.runAs(bus.accountId(), bus.region(), () -> {
+            if (!eventSources.takesServiceEvents(eventBusArn, bus.region(), ruleArn)) {
+                LOG.debugv("Rule {0} is not the managed rule of an event source of {1}", ruleArn, eventBusArn);
+                return;
+            }
+            JsonNode data = parseServiceEvent(eventJson);
+            String eventId = data.path("id").asText();
+            if (!serviceEventDeduplication.firstSeen(eventBusArn, eventId)) {
+                return;
+            }
+            try {
+                publishWebhookEvent(eventBusArn, bus.region(), sequenceNumber -> serviceEvent(data, sequenceNumber));
+            } catch (RuntimeException e) {
+                serviceEventDeduplication.forget(eventBusArn, eventId);
+                throw e;
+            }
+        });
+    }
+
+    private static JsonNode parseServiceEvent(String eventJson) {
+        try {
+            return MAPPER.readTree(eventJson);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("The event a rule forwards is not JSON", e);
+        }
+    }
+
+    private PublishedEvent serviceEvent(JsonNode data, String sequenceNumber) {
+        String eventId = data.path("id").asText();
+        ObjectNode system = JsonNodeFactory.instance.objectNode();
+        system.put("EventGroupId", eventId);
+        system.put("DeduplicationId", eventId);
+        system.put("ContentType", PUT_EVENTS_CONTENT_TYPE);
+        system.put("aws:IngestionTime", WebhookEvents.INGESTION_TIME.format(clock.instant()));
+        system.put("aws:Source", data.path("source").asText());
+        system.put("aws:DetailType", data.path("detail-type").asText());
+        system.put("aws:EventId", UUID.randomUUID().toString());
+        system.put("aws:SequenceNumber", sequenceNumber);
+        system.put("aws:DeliveryType", "LIVE");
+        return new PublishedEvent(data, JsonNodeFactory.instance.objectNode(), system);
+    }
+
     private PublishedEvent accept(EventBusV2 bus, List<SubscriberV2> running,
                                   List<Map.Entry<SubscriberV2, PublishedEvent>> deliveries,
                                   Function<String, PublishedEvent> build) {
@@ -687,6 +925,7 @@ public class EventBridgeV2Service implements Resettable {
         buses.clear();
         subscribers.clear();
         deliveriesByBus.clear();
+        serviceEventDeduplication.clear();
     }
 
     // ──────────────────────────── Subscriber settings ────────────────────────────
@@ -930,7 +1169,11 @@ public class EventBridgeV2Service implements Resettable {
 
     /** Where a subscriber is stored: under its bus's name while the bus exists, and under its bus's id after. */
     private String keyOf(SubscriberV2 subscriber, String region) {
-        return findEventBus(subscriber.getEventBusArn(), region).isPresent()
+        return keyOf(subscriber, region, subscribers.accountId());
+    }
+
+    private String keyOf(SubscriberV2 subscriber, String region, String accountId) {
+        return findEventBus(subscriber.getEventBusArn(), region, accountId).isPresent()
                 ? subscriberKey(region, busName(subscriber.getEventBusArn()), subscriber.getName())
                 : orphanKey(region, subscriber);
     }
