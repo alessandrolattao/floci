@@ -35,7 +35,8 @@ tomorrow, `MONTHLY`, `UnblendedCost`, with no grouping: one request, which costs
 the month-to-date cost and its currency, and that Cost Explorer's data can lag up to 24 hours. It
 exits non-zero when Cost Explorer does not answer, and when the month-to-date cost, plus the
 estimate when one is given, reaches 20 in the currency Cost Explorer reports (20 USD is under
-20 euro). It makes no other call, and creates no budget or alarm.
+20 euro), or the estimate alone does, since refunds and credits can make the month-to-date
+negative. It makes no other call, and creates no budget or alarm.
 
 ## Before a pull request
 

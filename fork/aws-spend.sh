@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fork-only: never sent to floci-io/floci (see FORK.md). The spend check before a measurement on
-# AWS: confirms the profile's session, prints what the month has cost so far as Cost Explorer reports
-# it, and fails when that cost, plus the measurement's estimated cost when given, reaches the cap.
+# AWS: confirms the profile's session, prints what the month has cost so far as Cost Explorer
+# reports it, and fails when that cost, plus the measurement's estimated cost when given, or the
+# estimate alone, reaches the cap.
 #
 #   fork/aws-spend.sh <profile> [estimated cost]
 #
@@ -57,5 +58,10 @@ if [ $# -eq 2 ]; then
 fi
 if LC_ALL=C awk -v a="$amount" -v e="$estimate" -v cap="$CAP" 'BEGIN { exit !(a + e >= cap) }'; then
     die "$spend reaches the cap of $CAP $unit: no measurement"
+fi
+# Refunds and credits can make the month-to-date negative, so the sum alone could pass an estimate
+# that reaches the cap by itself.
+if LC_ALL=C awk -v e="$estimate" -v cap="$CAP" 'BEGIN { exit !(e >= cap) }'; then
+    die "the estimate of $estimate $unit reaches the cap of $CAP $unit: no measurement"
 fi
 echo "aws-spend: $spend, under the cap of $CAP $unit"
