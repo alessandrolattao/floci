@@ -140,7 +140,8 @@
     },
     "AWS::DSQL::Cluster.MetricGroups": {
       "type": "list",
-      "member": "AWS::DSQL::Cluster/MetricGroup"
+      "member": "AWS::DSQL::Cluster/MetricGroup",
+      "maxItems": 20
     },
     "AWS::DSQL::Cluster.MultiRegionProperties": {
       "type": "structure",
@@ -3372,7 +3373,8 @@
     },
     "AWS::EMRServerless::Application/LogTypeList": {
       "type": "list",
-      "member": "AWS::EMRServerless::Application/LogTypeString"
+      "member": "AWS::EMRServerless::Application/LogTypeString",
+      "maxItems": 5
     },
     "AWS::EMRServerless::Application/LogTypeMapKeyValuePair": {
       "type": "structure",
@@ -3434,11 +3436,13 @@
     },
     "AWS::EMRServerless::Application/NetworkConfiguration.SecurityGroupIds": {
       "type": "list",
-      "member": "AWS::EMRServerless::Application/SecurityGroupId"
+      "member": "AWS::EMRServerless::Application/SecurityGroupId",
+      "maxItems": 5
     },
     "AWS::EMRServerless::Application/NetworkConfiguration.SubnetIds": {
       "type": "list",
-      "member": "AWS::EMRServerless::Application/SubnetId"
+      "member": "AWS::EMRServerless::Application/SubnetId",
+      "maxItems": 16
     },
     "AWS::EMRServerless::Application/PrometheusMonitoringConfiguration": {
       "type": "structure",
@@ -4099,7 +4103,8 @@
     },
     "AWS::Lambda::Function.Architectures": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "maxItems": 1
     },
     "AWS::Lambda::Function.CodeSigningConfigArn": {
       "type": "string",
@@ -4111,7 +4116,8 @@
     },
     "AWS::Lambda::Function.FileSystemConfigs": {
       "type": "list",
-      "member": "AWS::Lambda::Function/FileSystemConfig"
+      "member": "AWS::Lambda::Function/FileSystemConfig",
+      "maxItems": 1
     },
     "AWS::Lambda::Function.FunctionName": {
       "type": "string",
@@ -4271,11 +4277,13 @@
     },
     "AWS::Lambda::Function/ImageConfig.Command": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "maxItems": 1500
     },
     "AWS::Lambda::Function/ImageConfig.EntryPoint": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "maxItems": 1500
     },
     "AWS::Lambda::Function/LambdaManagedInstancesCapacityProviderConfig": {
       "type": "structure",
@@ -4415,11 +4423,13 @@
     },
     "AWS::Lambda::Function/VpcConfig.SecurityGroupIds": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "maxItems": 5
     },
     "AWS::Lambda::Function/VpcConfig.SubnetIds": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "maxItems": 16
     },
     "AWS::Lambda::LayerVersion": {
       "type": "structure",
@@ -4477,7 +4487,8 @@
     },
     "AWS::SES::ConfigurationSet.Tags": {
       "type": "list",
-      "member": "AWS::SES::ConfigurationSet/Tag"
+      "member": "AWS::SES::ConfigurationSet/Tag",
+      "maxItems": 50
     },
     "AWS::SES::ConfigurationSet/ArchivingOptions": {
       "type": "structure",

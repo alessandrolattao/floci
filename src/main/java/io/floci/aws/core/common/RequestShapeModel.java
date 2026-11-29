@@ -24,10 +24,11 @@ public record RequestShapeModel(Map<String, String> operations, Map<String, Shap
 
     /**
      * One shape: its type, the shape of each structure member and the members it requires, or the
-     * list element or map value shape, and any string or number constraints the vendor retains.
+     * list element or map value shape, and any string, number or list constraints the vendor retains.
      */
     public record Shape(String type, Map<String, String> members, String element, List<String> required,
-            Integer minLength, Integer maxLength, String pattern, BigDecimal minimum, BigDecimal maximum) {
+            Integer minLength, Integer maxLength, String pattern, BigDecimal minimum, BigDecimal maximum,
+            Integer maxItems) {
     }
 
     /** The vendored resource {@code name}; {@code description} names it in a failure. */
@@ -52,7 +53,8 @@ public record RequestShapeModel(Map<String, String> operations, Map<String, Shap
                     node.hasNonNull("maxLength") ? node.get("maxLength").asInt() : null,
                     node.hasNonNull("pattern") ? node.get("pattern").asText() : null,
                     node.hasNonNull("minimum") ? node.get("minimum").decimalValue() : null,
-                    node.hasNonNull("maximum") ? node.get("maximum").decimalValue() : null));
+                    node.hasNonNull("maximum") ? node.get("maximum").decimalValue() : null,
+                    node.hasNonNull("maxItems") ? node.get("maxItems").asInt() : null));
         }
         return new RequestShapeModel(Map.copyOf(operations), Map.copyOf(shapes));
     }

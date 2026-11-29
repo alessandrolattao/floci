@@ -19,8 +19,8 @@ The output has the request shapes' layout, so `RequestShapeModel` reads it: `ope
 resource type's properties shape, and `shapes` holds a `structure` for an object with properties
 (with `required` when the schema requires some of them), a `list`, a `map` for an object keyed by pattern, `string`, `integer`, `boolean` or `double`, and
 `json` for anything else (a free-form object, a value of several types), which is not checked. A
-`string` keeps the schema's `minLength`, `maxLength` and `pattern`, and a `double` its `minimum` and
-`maximum`.
+`string` keeps the schema's `minLength`, `maxLength` and `pattern`, a `double` its `minimum` and
+`maximum`, and a `list` its `maxItems`.
 
 The archive is live rather than a pinned dependency and keeps no older copy, so, as with
 `regen_iam_authorized_actions.py`:
@@ -190,7 +190,10 @@ def body_of(schema: dict, resource_type: str, name: str, node: dict, shapes: dic
     if kind == "array":
         items = node.get("items")
         member = shape_for(schema, resource_type, f"{name}[]", items, shapes) if isinstance(items, dict) else "Json"
-        return {"type": "list", "member": member}
+        body = {"type": "list", "member": member}
+        if "maxItems" in node:
+            body["maxItems"] = node["maxItems"]
+        return body
     body = {"type": SCHEMA_SCALARS.get(kind, "json")}
     for constraint in SCALAR_CONSTRAINTS.get(kind, ()):
         if constraint in node:

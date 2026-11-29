@@ -925,7 +925,7 @@ class SesCfnProvisionerTest {
         assertTrue(cleanup.complete());
         provisioner.clearUpdate(resource);
 
-        assertTrue(resource.getAttributes().keySet().stream().noneMatch(key -> key.startsWith("__FlociSes")));
+        assertTrue(resource.getAttributes().keySet().stream().noneMatch(key -> key.endsWith("Snapshot")));
         assertTrue(provisioner.rollbackUpdate(resource));
         verify(ses, times(1)).setConfigurationSetDeliveryOptions(any(), any(), any());
     }
@@ -981,6 +981,175 @@ class SesCfnProvisionerTest {
         assertThrows(AwsException.class,
                 () -> provisioner.delete("AWS::SES::ConfigurationSet", "failed", "us-east-1"));
     }
+
+    @Test
+    void createPassesTheTemplateTagsThroughTheValidatedCreate() throws Exception {
+        StackResource resource = configurationSetResource(null);
+
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "Tags": [{"Key": "team", "Value": "mail"}, {"Key": "env", "Value": "dev"}]}
+                """), context(null));
+
+        ArgumentCaptor<ConfigurationSet> created = ArgumentCaptor.forClass(ConfigurationSet.class);
+        verify(ses).createConfigurationSet(created.capture(), eq("us-east-1"));
+        assertEquals(List.of(new Tag("team", "mail"), new Tag("env", "dev")), created.getValue().getTags());
+        assertEquals("[\"team\",\"env\"]",
+                resource.getAttributes().get(SesCfnProvisioner.CONFIGURATION_SET_TAG_KEYS_ATTR));
+        verify(ses, never()).tagResource(any(), any(), any());
+    }
+
+    @Test
+    void aTagKeyGivenTwiceTakesItsLastValue() throws Exception {
+        provisioner.provision(configurationSetResource(null), props("""
+                {"Name": "delivery", "Tags": [{"Key": "team", "Value": "a"}, {"Key": "team", "Value": "b"}]}
+                """), context(null));
+
+        verify(ses).createConfigurationSet(argThat(set -> List.of(new Tag("team", "b")).equals(set.getTags())),
+                eq("us-east-1"));
+    }
+
+    @Test
+    void tagsLeftOutByNoValueAreNotSet() throws Exception {
+        provisioner.provision(configurationSetResource(null), props("""
+                {"Name": "delivery", "Tags": [{"Key": "team", "Value": "mail"}, {"Ref": "AWS::NoValue"}]}
+                """), ProvisionContexts.standalone(null, null));
+
+        verify(ses).createConfigurationSet(argThat(set -> List.of(new Tag("team", "mail")).equals(set.getTags())),
+                eq("us-east-1"));
+    }
+
+    @Test
+    void aReservedTagKeyIsRefusedAsCloudFormationRefusesItBeforeCreation() throws Exception {
+        JsonNode properties = props("""
+                {"Name": "delivery", "Tags": [{"Key": "aws:reserved", "Value": "x"}]}
+                """);
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
+
+        assertEquals("aws: prefixed tag key names are not allowed for external use.", failure.getMessage());
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "129 | 1  | #/Tags/0/Key: expected maxLength: 128, actual: 129",
+        "4   | 51 | #/Tags: expected maximum item count: 50, found: 51"})
+    void tagsTheSchemaRefusesFailModelValidationBeforeCreation(int keyLength, int count, String violation)
+            throws Exception {
+        StringBuilder tags = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            String key = (i + "k".repeat(keyLength)).substring(0, keyLength);
+            tags.append(i == 0 ? "" : ",").append("{\"Key\": \"").append(key).append("\", \"Value\": \"v\"}");
+        }
+        JsonNode properties = props("{\"Name\": \"delivery\", \"Tags\": [" + tags + "]}");
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
+
+        assertEquals("InvalidRequest", failure.getErrorCode());
+        assertEquals("Model validation failed (" + violation + ")", failure.getMessage());
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
+    @Test
+    void inPlaceUpdateTagsAndUntagsTheDifferenceWithoutCreatingAgain() throws Exception {
+        StackResource resource = taggedConfigurationSet();
+
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "Tags": [{"Key": "env", "Value": "prod"}, {"Key": "owner", "Value": "ale"}]}
+                """), taggedUpdateContext());
+
+        verify(ses).untagResource(CONFIGURATION_SET_ARN, "us-east-1", List.of("team"));
+        verify(ses).tagResource(CONFIGURATION_SET_ARN, "us-east-1",
+                List.of(new Tag("env", "prod"), new Tag("owner", "ale")));
+        verify(ses, times(1)).createConfigurationSet(any(ConfigurationSet.class), any());
+        verify(ses, never()).setConfigurationSetDeliveryOptions(any(), any(), any());
+        assertEquals("[\"env\",\"owner\"]",
+                resource.getAttributes().get(SesCfnProvisioner.CONFIGURATION_SET_TAG_KEYS_ATTR));
+    }
+
+    @Test
+    void updateWithoutTagsUntagsOnlyTheKeysTheStackWrote() throws Exception {
+        StackResource resource = taggedConfigurationSet();
+        ConfigurationSet stored = new ConfigurationSet("delivery");
+        stored.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev"), new Tag("outside", "x")));
+        when(configurationSets.get("delivery", "us-east-1")).thenReturn(stored);
+
+        provisioner.provision(resource, props("{\"Name\": \"delivery\"}"), taggedUpdateContext());
+
+        verify(ses).untagResource(CONFIGURATION_SET_ARN, "us-east-1", List.of("team", "env"));
+        verify(ses, never()).tagResource(any(), any(), any());
+        assertEquals("[]", resource.getAttributes().get(SesCfnProvisioner.CONFIGURATION_SET_TAG_KEYS_ATTR));
+    }
+
+    @Test
+    void rollbackPutsBackTheTagsAnInPlaceUpdateChanged() throws Exception {
+        StackResource resource = taggedConfigurationSet();
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "Tags": [{"Key": "env", "Value": "prod"}, {"Key": "owner", "Value": "ale"}]}
+                """), taggedUpdateContext());
+
+        assertTrue(provisioner.rollbackUpdate(resource));
+
+        verify(ses).untagResource(CONFIGURATION_SET_ARN, "us-east-1", List.of("owner"));
+        verify(ses).tagResource(CONFIGURATION_SET_ARN, "us-east-1",
+                List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        assertEquals("[\"team\",\"env\"]",
+                resource.getAttributes().get(SesCfnProvisioner.CONFIGURATION_SET_TAG_KEYS_ATTR));
+        assertFalse(provisioner.completeUpdate(resource).applicable());
+    }
+
+    @Test
+    void failedTagUpdatePutsBackTheDeliveryOptionsAndTheTagsBeforeItPropagates() throws Exception {
+        StackResource resource = taggedConfigurationSet();
+        ConfigurationSet stored = new ConfigurationSet("delivery");
+        DeliveryOptions require = new DeliveryOptions();
+        require.setTlsPolicy("REQUIRE");
+        stored.setDeliveryOptions(require);
+        stored.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        when(configurationSets.get("delivery", "us-east-1")).thenReturn(stored);
+        doThrow(new AwsException("BadRequestException", "Tags can only contain letters", 400)).doNothing()
+                .when(ses).tagResource(eq(CONFIGURATION_SET_ARN), eq("us-east-1"), any());
+        JsonNode properties = props("""
+                {"Name": "delivery", "DeliveryOptions": {"TlsPolicy": "OPTIONAL"},
+                 "Tags": [{"Key": "team", "Value": "mail#"}]}
+                """);
+        ProvisionContext update = taggedUpdateContext();
+
+        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(resource, properties, update));
+
+        assertTrue(failure.getMessage().startsWith("Tags can only contain letters (Service: SesV2, Status Code: 400, "),
+                failure.getMessage());
+        verify(ses).setConfigurationSetDeliveryOptions(eq("delivery"),
+                argThat(options -> options != null && "OPTIONAL".equals(options.getTlsPolicy())), eq("us-east-1"));
+        verify(ses).setConfigurationSetDeliveryOptions(eq("delivery"),
+                argThat(options -> options != null && "REQUIRE".equals(options.getTlsPolicy())), eq("us-east-1"));
+        verify(ses).tagResource(CONFIGURATION_SET_ARN, "us-east-1",
+                List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        assertFalse(provisioner.retainsFailedUpdateState(resource));
+        assertFalse(provisioner.completeUpdate(resource).applicable());
+    }
+
+    private static final String CONFIGURATION_SET_ARN = "arn:aws:ses:us-east-1:000000000000:configuration-set/delivery";
+
+    /** A set a stack created with team=mail and env=dev, stored with those tags. */
+    private StackResource taggedConfigurationSet() throws Exception {
+        StackResource resource = configurationSetResource(null);
+        provisioner.provision(resource, props(TAGGED_PROPERTIES), context(null));
+        ConfigurationSet stored = new ConfigurationSet("delivery");
+        stored.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        when(configurationSets.get("delivery", "us-east-1")).thenReturn(stored);
+        return resource;
+    }
+
+    private ProvisionContext taggedUpdateContext() throws Exception {
+        return configurationSetUpdateContext("delivery", props(TAGGED_PROPERTIES));
+    }
+
+    private static final String TAGGED_PROPERTIES = """
+            {"Name": "delivery", "Tags": [{"Key": "team", "Value": "mail"}, {"Key": "env", "Value": "dev"}]}
+            """;
 
     private void storedDeliveryOptions(String name, String tlsPolicy) {
         ConfigurationSet stored = new ConfigurationSet(name);

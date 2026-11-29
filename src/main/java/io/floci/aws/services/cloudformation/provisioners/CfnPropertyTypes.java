@@ -185,6 +185,10 @@ final class CfnPropertyTypes {
         void checkString(String path, Shape shape, String value) {
         }
 
+        /** Checks the list {@code value} at {@code path} against {@code shape}'s constraints; none by default. */
+        void checkList(String path, Shape shape, JsonNode value) {
+        }
+
         /** Checks the members {@code shape} requires of the object {@code value} at {@code path}; none by default. */
         void checkRequired(String path, JsonNode value, Shape shape) {
         }
@@ -214,7 +218,7 @@ final class CfnPropertyTypes {
             return switch (shape.type()) {
                 case "structure" -> readObject(path, property, value, shape);
                 case "map" -> readMap(path, property, value, shape.element());
-                case "list" -> readList(path, property, value, shape.element());
+                case "list" -> readList(path, property, value, shape);
                 case "string" -> readString(path, property, value, shape);
                 case "integer" -> readInteger(path, property, value);
                 case "boolean" -> readBoolean(path, property, value);
@@ -262,13 +266,14 @@ final class CfnPropertyTypes {
             return out;
         }
 
-        private JsonNode readList(String path, String property, JsonNode value, String itemShape) {
+        private JsonNode readList(String path, String property, JsonNode value, Shape shape) {
             if (!expect(path, property, value, JsonNodeType.ARRAY)) {
                 return null;
             }
+            checkList(path, shape, value);
             ArrayNode out = JsonNodeFactory.instance.arrayNode();
             for (int i = 0; i < value.size(); i++) {
-                JsonNode read = read(child(path, String.valueOf(i)), String.valueOf(i), value.get(i), itemShape);
+                JsonNode read = read(child(path, String.valueOf(i)), String.valueOf(i), value.get(i), shape.element());
                 if (read != null) {
                     out.add(read);
                 }
@@ -331,10 +336,13 @@ final class CfnPropertyTypes {
      * {@link #finish}, so every value read has passed template validation first, as on AWS.
      *
      * <p>{@link #checkingSchemaKeywords} also has the handler's model validation check the schema's
-     * {@code pattern} of a string and {@code minimum} and {@code maximum} of a number, as an
+     * {@code minLength}, {@code maxLength} and {@code pattern} of a string, {@code minimum} and
+     * {@code maximum} of a number, and {@code maxItems} of a list, as an
      * {@code AWS::SES::ConfigurationSet}'s handler does (measured in eu-west-1, 2026-11-29): "Model
      * validation failed (#/DeliveryOptions/TlsPolicy: failed validation constraint for keyword
-     * [pattern])". A provisioner opts in once its resource type's handler is measured to check them.
+     * [pattern])", "(#/Tags/0/Key: expected maxLength: 128, actual: 129)", "(#/Tags: expected maximum
+     * item count: 50, found: 51)". A provisioner opts in once its resource type's handler is measured
+     * to check them.
      */
     static final class Reader extends ShapeWalk {
 
@@ -443,8 +451,21 @@ final class CfnPropertyTypes {
 
         @Override
         void checkString(String path, Shape shape, String value) {
-            if (schemaKeywords && shape.pattern() != null && !matchesPattern(shape.pattern(), value)) {
+            if (!schemaKeywords) {
+                return;
+            }
+            String length = lengthViolation(shape, value);
+            if (length != null) {
+                recordModelFailure(path, length);
+            } else if (shape.pattern() != null && !matchesPattern(shape.pattern(), value)) {
                 recordModelFailure(path, keywordViolation("pattern"));
+            }
+        }
+
+        @Override
+        void checkList(String path, Shape shape, JsonNode value) {
+            if (schemaKeywords && shape.maxItems() != null && value.size() > shape.maxItems()) {
+                recordModelFailure(path, "expected maximum item count: " + shape.maxItems() + ", found: " + value.size());
             }
         }
 
@@ -559,14 +580,9 @@ final class CfnPropertyTypes {
             if (!hasStringConstraints(shape)) {
                 return;
             }
-            int length = value.codePointCount(0, value.length());
-            if (shape.minLength() != null && length < shape.minLength()) {
-                record(new Violation(path, "expected minLength: " + shape.minLength() + ", actual: " + length,
-                        true), true);
-            }
-            if (shape.maxLength() != null && length > shape.maxLength()) {
-                record(new Violation(path, "expected maxLength: " + shape.maxLength() + ", actual: " + length,
-                        true), true);
+            String length = lengthViolation(shape, value);
+            if (length != null) {
+                record(new Violation(path, length, true), true);
             }
             if (shape.pattern() != null && !matchesPattern(shape.pattern(), value)) {
                 record(new Violation(path, keywordViolation("pattern"), true), true);
@@ -686,6 +702,22 @@ final class CfnPropertyTypes {
      */
     private static boolean matchesPattern(String pattern, String value) {
         return Pattern.compile(pattern).matcher(value).find();
+    }
+
+    /**
+     * Model validation's violation of a string's {@code minLength} or {@code maxLength}, counted in
+     * code points, or null when its length is within both. A value is never below one and above the
+     * other.
+     */
+    private static String lengthViolation(Shape shape, String value) {
+        int length = value.codePointCount(0, value.length());
+        if (shape.minLength() != null && length < shape.minLength()) {
+            return "expected minLength: " + shape.minLength() + ", actual: " + length;
+        }
+        if (shape.maxLength() != null && length > shape.maxLength()) {
+            return "expected maxLength: " + shape.maxLength() + ", actual: " + length;
+        }
+        return null;
     }
 
     /** Model validation's violation of the schema keyword {@code keyword}. */

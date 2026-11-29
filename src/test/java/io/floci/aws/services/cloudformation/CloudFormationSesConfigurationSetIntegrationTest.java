@@ -21,12 +21,16 @@ import software.amazon.awssdk.services.cloudformation.model.StackEvent;
 import software.amazon.awssdk.services.sesv2.SesV2Client;
 import software.amazon.awssdk.services.sesv2.model.DeliveryOptions;
 import software.amazon.awssdk.services.sesv2.model.NotFoundException;
+import software.amazon.awssdk.services.sesv2.model.Tag;
 import software.amazon.awssdk.services.sesv2.model.TlsPolicy;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.awaitility.Awaitility.await;
@@ -320,6 +324,125 @@ class CloudFormationSesConfigurationSetIntegrationTest {
                 .parameters(Parameter.builder().parameterKey("Strict").parameterValue("false").build()));
         CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_COMPLETE");
         assertNoDeliveryOption(setName);
+    }
+
+    @Test
+    void tagsAreSetOnCreateAndDrivenToTheTemplateByEachUpdate() {
+        String setName = stackName + "-tags";
+
+        CfnStackWaits.createStack(cfn, stackName, configurationSetTemplate(tagged(setName,
+                "{\"Key\": \"team\", \"Value\": \"mail\"}, {\"Key\": \"env\", \"Value\": \"dev\"}")), "CREATE_COMPLETE");
+        assertEquals(Map.of("team", "mail", "env", "dev"), tags(setName));
+
+        CfnStackWaits.updateStack(cfn, stackName, configurationSetTemplate(tagged(setName,
+                "{\"Key\": \"team\", \"Value\": \"mail\"}, {\"Key\": \"env\", \"Value\": \"dev\"}, "
+                        + "{\"Key\": \"owner\", \"Value\": \"ale\"}")), "UPDATE_COMPLETE");
+        assertEquals(Map.of("team", "mail", "env", "dev", "owner", "ale"), tags(setName));
+
+        CfnStackWaits.updateStack(cfn, stackName, configurationSetTemplate(tagged(setName,
+                "{\"Key\": \"team\", \"Value\": \"mail\"}, {\"Key\": \"env\", \"Value\": \"prod\"}, "
+                        + "{\"Key\": \"owner\", \"Value\": \"ale\"}")), "UPDATE_COMPLETE");
+        assertEquals(Map.of("team", "mail", "env", "prod", "owner", "ale"), tags(setName));
+
+        CfnStackWaits.updateStack(cfn, stackName, configurationSetTemplate(tagged(setName,
+                "{\"Key\": \"env\", \"Value\": \"prod\"}, {\"Key\": \"owner\", \"Value\": \"ale\"}")), "UPDATE_COMPLETE");
+        assertEquals(Map.of("env", "prod", "owner", "ale"), tags(setName));
+
+        CfnStackWaits.updateStack(cfn, stackName,
+                configurationSetTemplate("{\"Name\": \"" + setName + "\"}"), "UPDATE_COMPLETE");
+        assertEquals(Map.of(), tags(setName));
+    }
+
+    @Test
+    void aTagKeyGivenTwiceTakesItsLastValue() {
+        String setName = stackName + "-tags";
+
+        CfnStackWaits.createStack(cfn, stackName, configurationSetTemplate(tagged(setName,
+                "{\"Key\": \"team\", \"Value\": \"a\"}, {\"Key\": \"team\", \"Value\": \"b\"}")), "CREATE_COMPLETE");
+
+        assertEquals(Map.of("team", "b"), tags(setName));
+    }
+
+    @ParameterizedTest
+    @MethodSource("refusedTags")
+    void tagsAwsRefusesFailTheCreateWithItsMessage(String tags, String reason) {
+        String setName = stackName + "-tags";
+        cfn.createStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate(
+                tagged(setName, tags))));
+
+        CfnStackWaits.awaitStatus(cfn, stackName, "ROLLBACK_COMPLETE");
+        assertEquals(reason, CfnStackWaits.failedResourceReason(stackName));
+        assertTrue(hasEvent("ConfigurationSet", "CREATE_FAILED"));
+        assertEquals("The following resource(s) failed to create: [ConfigurationSet]. Rollback requested by user.",
+                stackReason("ROLLBACK_IN_PROGRESS"));
+        assertThrows(NotFoundException.class,
+                () -> ses.getConfigurationSet(request -> request.configurationSetName(setName)));
+    }
+
+    static Stream<Arguments> refusedTags() {
+        return Stream.of(
+                Arguments.of("{\"Key\": \"aws:reserved\", \"Value\": \"x\"}",
+                        "aws: prefixed tag key names are not allowed for external use."),
+                Arguments.of("{\"Key\": \"" + "k".repeat(129) + "\", \"Value\": \"x\"}",
+                        "Model validation failed (#/Tags/0/Key: expected maxLength: 128, actual: 129)"),
+                Arguments.of(numberedTags(51),
+                        "Model validation failed (#/Tags: expected maximum item count: 50, found: 51)"));
+    }
+
+    @Test
+    void failedUpdatesLeaveTheTagsTheSetHadBefore() {
+        String setName = stackName + "-tags";
+        String teamAndEnv = "{\"Key\": \"team\", \"Value\": \"mail\"}, {\"Key\": \"env\", \"Value\": \"dev\"}";
+        CfnStackWaits.createStack(cfn, stackName, configurationSetTemplate(tagged(setName, teamAndEnv)), "CREATE_COMPLETE");
+
+        updateWithDependentFailure(tagged(setName, "{\"Key\": \"team\", \"Value\": \"mail\"}, "
+                + "{\"Key\": \"env\", \"Value\": \"prod\"}, {\"Key\": \"owner\", \"Value\": \"ale\"}"));
+        CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
+        assertEquals(Map.of("team", "mail", "env", "dev"), tags(setName));
+
+        cfn.updateStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate(tagged(setName,
+                "{\"Key\": \"team\", \"Value\": \"mail\"}, {\"Key\": \"aws:reserved\", \"Value\": \"x\"}"))));
+        CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
+        assertEquals("aws: prefixed tag key names are not allowed for external use.",
+                CfnStackWaits.failedResourceReason(stackName));
+        assertEquals("The following resource(s) failed to update: [ConfigurationSet].",
+                stackReason("UPDATE_ROLLBACK_IN_PROGRESS"));
+        assertEquals(Map.of("team", "mail", "env", "dev"), tags(setName));
+
+        cfn.updateStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate(
+                tagged(setName, numberedTags(51)))));
+        CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
+        assertEquals("Model validation failed (#/Tags: expected maximum item count: 50, found: 51)",
+                CfnStackWaits.failedResourceReason(stackName));
+        assertEquals(Map.of("team", "mail", "env", "dev"), tags(setName));
+    }
+
+    /**
+     * The set's tags other than CloudFormation's {@code aws:} system tags, as GetConfigurationSet and
+     * ListTagsForResource both return them.
+     */
+    private Map<String, String> tags(String setName) {
+        List<Tag> read = ses.getConfigurationSet(request -> request.configurationSetName(setName)).tags();
+        List<Tag> listed = ses.listTagsForResource(request -> request.resourceArn(
+                "arn:aws:ses:us-east-1:000000000000:configuration-set/" + setName)).tags();
+        Map<String, String> tags = templateTags(read);
+        assertEquals(tags, templateTags(listed));
+        return tags;
+    }
+
+    private static Map<String, String> templateTags(List<Tag> tags) {
+        return tags.stream().filter(tag -> !tag.key().startsWith("aws:"))
+                .collect(Collectors.toMap(Tag::key, Tag::value));
+    }
+
+    private static String tagged(String setName, String tags) {
+        return "{\"Name\": \"" + setName + "\", \"Tags\": [" + tags + "]}";
+    }
+
+    private static String numberedTags(int count) {
+        return IntStream.rangeClosed(1, count)
+                .mapToObj(i -> "{\"Key\": \"key" + i + "\", \"Value\": \"value" + i + "\"}")
+                .collect(Collectors.joining(", "));
     }
 
     private void assertRequireWithMaxDeliverySeconds300(String setName) {

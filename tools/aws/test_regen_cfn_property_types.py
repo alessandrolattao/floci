@@ -27,7 +27,8 @@ SCHEMA = {
         "Name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z]+$"},
         "Targets": {"type": "array", "items": {"$ref": "#/definitions/Target"}},
         "Pattern": {"type": "object"},
-        "Tags": {"type": "array", "items": {"type": "object", "properties": {"Key": {"type": "string"}}}},
+        "Tags": {"type": "array", "maxItems": 50,
+                 "items": {"type": "object", "properties": {"Key": {"type": "string"}}}},
     },
     "required": ["Name"],
 }
@@ -62,6 +63,7 @@ def test_each_schema_type_becomes_a_shape(monkeypatch):
     assert shapes["AWS::Test::Thing/Retry"] == {"type": "structure", "members": {
         "Attempts": "Integer", "Enabled": "Boolean", "Ratio": "Double", "Seconds": "AWS::Test::Thing/Retry.Seconds"}}
     assert shapes["AWS::Test::Thing/Retry.Seconds"] == {"type": "double", "minimum": 300, "maximum": 50400}
+    assert shapes["AWS::Test::Thing.Tags"] == {"type": "list", "member": "AWS::Test::Thing.Tags[]", "maxItems": 50}
     assert shapes["AWS::Test::Thing.Tags[]"] == {"type": "structure", "members": {"Key": "String"}}
     for name, kind in [("String", "string"), ("Integer", "integer"), ("Boolean", "boolean"), ("Double", "double"),
                        ("Json", "json")]:
@@ -100,6 +102,18 @@ def test_ses_configuration_set_delivery_options_keep_their_schema_constraints():
     assert shapes[options["members"]["TlsPolicy"]] == {"type": "string", "pattern": "REQUIRE|OPTIONAL"}
     assert options["members"]["SendingPoolName"] == "String"
     assert shapes[options["members"]["MaxDeliverySeconds"]] == {"type": "double", "minimum": 300, "maximum": 50400}
+
+
+def test_ses_configuration_set_tags_keep_their_schema_constraints():
+    doc = json.loads(r.OUTPUT.read_text(encoding="utf-8"))
+    shapes = doc["shapes"]
+    tags = shapes[shapes[doc["operations"]["AWS::SES::ConfigurationSet"]]["members"]["Tags"]]
+
+    assert tags == {"type": "list", "member": "AWS::SES::ConfigurationSet/Tag", "maxItems": 50}
+    tag = shapes[tags["member"]]
+    assert tag["required"] == ["Key", "Value"]
+    assert shapes[tag["members"]["Key"]] == {"type": "string", "minLength": 1, "maxLength": 128}
+    assert shapes[tag["members"]["Value"]] == {"type": "string", "minLength": 0, "maxLength": 256}
 
 
 def test_validate_names_a_missing_shape_and_a_broken_anchor():

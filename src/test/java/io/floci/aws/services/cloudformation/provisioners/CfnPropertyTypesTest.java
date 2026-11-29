@@ -36,8 +36,12 @@ class CfnPropertyTypesTest {
                   "Config": "AWS::Test::Thing/Config", "Pattern": "Json", "Ratio": "Double",
                   "Limits": "AWS::Test::Thing/Limits"}},
                 "AWS::Test::Thing/Limits": {"type": "structure", "members": {
-                  "Policy": "AWS::Test::Thing/Limits.Policy", "Seconds": "AWS::Test::Thing/Limits.Seconds"}},
+                  "Policy": "AWS::Test::Thing/Limits.Policy", "Seconds": "AWS::Test::Thing/Limits.Seconds",
+                  "Label": "AWS::Test::Thing/Limits.Label", "Pairs": "AWS::Test::Thing/Limits.Pairs"}},
                 "AWS::Test::Thing/Limits.Policy": {"type": "string", "pattern": "REQUIRE|OPTIONAL"},
+                "AWS::Test::Thing/Limits.Label": {"type": "string", "minLength": 1, "maxLength": 4},
+                "AWS::Test::Thing/Limits.Pairs": {"type": "list", "member": "AWS::Test::Thing/Pair", "maxItems": 2},
+                "AWS::Test::Thing/Pair": {"type": "structure", "members": {"Key": "String"}},
                 "AWS::Test::Thing/Limits.Seconds": {"type": "double", "minimum": 300, "maximum": 50400},
                 "AWS::Test::Thing/Config": {"type": "structure", "members": {
                   "Headers": "AWS::Test::Thing/Config.Headers", "Count": "Integer",
@@ -121,9 +125,12 @@ class CfnPropertyTypesTest {
 
     @Test
     void schemaKeywordsAreLeftUncheckedUnlessTheProvisionerOptsIn() {
-        JsonNode read = read("{\"Limits\": {\"Policy\": \"BOGUS\", \"Seconds\": 299}}", "AWS::Test::Thing");
+        String limits = "{\"Limits\": {\"Policy\": \"BOGUS\", \"Seconds\": 299, \"Label\": \"\","
+                + " \"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}, {\"Key\": \"c\"}]}}";
 
-        assertEquals(json("{\"Limits\": {\"Policy\": \"BOGUS\", \"Seconds\": 299}}"), read);
+        assertEquals(json(limits), read(limits, "AWS::Test::Thing"));
+        String longLabel = "{\"Limits\": {\"Label\": \"abcde\"}}";
+        assertEquals(json(longLabel), read(longLabel, "AWS::Test::Thing"));
     }
 
     @ParameterizedTest
@@ -147,6 +154,14 @@ class CfnPropertyTypesTest {
                 Arguments.of("{\"Seconds\": 299.5}", minimum),
                 Arguments.of("{\"Seconds\": \"299\"}", minimum),
                 Arguments.of("{\"Seconds\": 50401}", maximum),
+                Arguments.of("{\"Label\": \"\"}",
+                        "Model validation failed (#/Config/Limits/Label: expected minLength: 1, actual: 0)"),
+                Arguments.of("{\"Label\": \"abcde\"}",
+                        "Model validation failed (#/Config/Limits/Label: expected maxLength: 4, actual: 5)"),
+                Arguments.of("{\"Label\": \"\uD83D\uDE00bcde\"}",
+                        "Model validation failed (#/Config/Limits/Label: expected maxLength: 4, actual: 5)"),
+                Arguments.of("{\"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}, {\"Key\": \"c\"}]}",
+                        "Model validation failed (#/Config/Limits/Pairs: expected maximum item count: 2, found: 3)"),
                 Arguments.of("{\"Seconds\": \"abc\"}",
                         "Model validation failed (#/Config/Limits/Seconds: expected type: Number, found: String)"));
     }
@@ -160,6 +175,8 @@ class CfnPropertyTypesTest {
         assertEquals(0, BigDecimal.valueOf(50400).compareTo(read.path("Limits").path("Seconds").decimalValue()));
         assertEquals(300, readCheckingSchemaKeywords("{\"Limits\": {\"Seconds\": 300}}", "AWS::Test::Thing")
                 .path("Limits").path("Seconds").intValue());
+        String withinLimits = "{\"Limits\": {\"Label\": \"\uD83D\uDE00bcd\", \"Pairs\": [{\"Key\": \"a\"}, {\"Key\": \"b\"}]}}";
+        assertEquals(json(withinLimits), readCheckingSchemaKeywords(withinLimits, "AWS::Test::Thing"));
     }
 
     @Test
