@@ -17,6 +17,7 @@ import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -337,25 +338,39 @@ final class CfnPropertyTypes {
      * Template validation failures are thrown at once; the first model validation failure waits for
      * {@link #finish}, so every value read has passed template validation first, as on AWS.
      *
-     * <p>{@link #checkingSchemaKeywords} also has the handler's model validation check the schema's
-     * {@code minLength}, {@code maxLength} and {@code pattern} of a string, {@code minimum} and
-     * {@code maximum} of a number, and {@code maxItems} of a list, as an
-     * {@code AWS::SES::ConfigurationSet}'s handler does (measured in eu-west-1, 2026-11-29): "Model
-     * validation failed (#/DeliveryOptions/TlsPolicy: failed validation constraint for keyword
-     * [pattern])", "(#/Tags/0/Key: expected maxLength: 128, actual: 129)", "(#/Tags: expected maximum
-     * item count: 50, found: 51)". With no template validation before it, the same handler checks
-     * the schema's {@code type}, {@code required} and {@code additionalProperties} too: a value of
-     * another type where an object, a list, a string or a number is expected, a scalar named String
-     * as CloudFormation hands it over as text, "(#/DeliveryOptions: expected type: JSONObject, found:
-     * String)", "(#/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String)" for
-     * true; a missing member, "(#/Tags/0: required key [Key] not found)"; and an unknown member at
-     * any depth, at {@code #}, "(#: extraneous key [SharedPoolDeliveryMode] is not permitted)". A
-     * provisioner opts in once its resource type's handler is measured to check them.
+     * <p>{@link #checkingSchemaKeywords} reads instead as an {@code AWS::SES::ConfigurationSet}'s handler
+     * validates its model, with no template validation before it (measured in eu-west-1, 2026-11-29).
+     * It checks a string's {@code minLength}, {@code maxLength} and {@code pattern}, a number's
+     * {@code minimum} and {@code maximum}, a list's {@code maxItems}, and the schema's {@code type},
+     * {@code required} and {@code additionalProperties}, and {@link #finish} fails the way the handler
+     * does:
+     * <ul>
+     *   <li>when a value does not convert to the handler's model (an object, a list or a scalar where
+     *   another is expected, a number given as true or as text that spells none), with every violation
+     *   of the properties as CloudFormation hands them over, every scalar as text, one per line: a
+     *   number fails as a String whatever its value, and an unknown member is named at its own object,
+     *   "(#/DeliveryOptions: extraneous key [Bogus] is not permitted\n#/DeliveryOptions/MaxDeliverySeconds:
+     *   expected type: Number, found: String)";</li>
+     *   <li>otherwise, when a member is unknown, with the first one alone, at {@code #}: "(#: extraneous
+     *   key [SharedPoolDeliveryMode] is not permitted)";</li>
+     *   <li>otherwise with every violation, grouped where their paths meet as {@code grouped} groups them:
+     *   "(#/Tags/0: 2 schema violations found)\n#/Tags/0: required key [Key] not found
+     *   (#/Tags/0)\n#/Tags/0: required key [Value] not found (#/Tags/0)".</li>
+     * </ul>
+     * At each object a missing member comes first, then an unknown one, then the members in the order
+     * of a Java {@code HashMap} of their names, the order the handler's validator reports them in: a
+     * Tag's Value before its Key, MaxDeliverySeconds before TlsPolicy, whatever the template's order.
+     * Integers and booleans, which no opted-in type has, read as without it. A provisioner opts in once
+     * its resource type's handler is measured to check them.
      */
     static final class Reader extends ShapeWalk {
 
         private AwsException modelFailure;
         private boolean schemaKeywords;
+        private final List<Violation> handedOver = new ArrayList<>();
+        private final List<Violation> converted = new ArrayList<>();
+        private boolean unconverted;
+        private Violation firstUnknown;
 
         Reader(CloudFormationTemplateEngine engine) {
             this(engine, Holder.MODEL);
@@ -384,14 +399,23 @@ final class CfnPropertyTypes {
             return read(property, props.get(property), propertyShape(resourceType, property));
         }
 
-        /** This reader, checking the schema keywords of every value it reads from now on. */
+        /** This reader, validating every value it reads from now on as the handler's model validation does. */
         Reader checkingSchemaKeywords() {
             schemaKeywords = true;
             return this;
         }
 
-        /** Throws the first model validation failure found by {@link #read}, if any. */
+        /** Throws the model validation failure of what {@link #read} found, if any. */
         void finish() {
+            if (unconverted) {
+                throw listed(handedOver);
+            }
+            if (firstUnknown != null) {
+                throw grouped(List.of(firstUnknown));
+            }
+            if (!converted.isEmpty()) {
+                throw grouped(converted);
+            }
             if (modelFailure != null) {
                 throw modelFailure;
             }
@@ -402,7 +426,8 @@ final class CfnPropertyTypes {
             if (!schemaKeywords) {
                 throw templateMismatch(property, expected, found);
             }
-            recordModelFailure(path, "expected type: " + expected + ", found: " + found);
+            unconverted = true;
+            handedOver.add(new Violation(path, "expected type: " + expected + ", found: " + found));
         }
 
         @Override
@@ -413,9 +438,24 @@ final class CfnPropertyTypes {
             for (String member : shape.required()) {
                 JsonNode given = value.get(member);
                 if (given == null || given.isNull()) {
-                    recordModelFailure(path, "required key [" + member + "] not found");
+                    violation(path, "required key [" + member + "] not found");
                 }
             }
+        }
+
+        /** The unknown members first, then the others, each in a Java {@code HashMap}'s order of their names. */
+        @Override
+        Iterable<Map.Entry<String, JsonNode>> members(JsonNode value, Shape shape) {
+            if (!schemaKeywords) {
+                return super.members(value, shape);
+            }
+            Map<String, JsonNode> unknown = new HashMap<>();
+            Map<String, JsonNode> known = new HashMap<>();
+            value.properties().forEach(member -> (shape.members().containsKey(member.getKey()) ? known : unknown)
+                    .put(member.getKey(), member.getValue()));
+            List<Map.Entry<String, JsonNode>> ordered = new ArrayList<>(unknown.entrySet());
+            ordered.addAll(known.entrySet());
+            return ordered;
         }
 
         @Override
@@ -423,7 +463,11 @@ final class CfnPropertyTypes {
             if (!schemaKeywords) {
                 return super.readUnknown(path, name, raw);
             }
-            recordModelFailure("", "extraneous key [" + name + "] is not permitted");
+            String extraneous = "extraneous key [" + name + "] is not permitted";
+            handedOver.add(new Violation(path, extraneous));
+            if (firstUnknown == null) {
+                firstUnknown = new Violation("", extraneous);
+            }
             return null;
         }
 
@@ -468,26 +512,31 @@ final class CfnPropertyTypes {
                 mismatch(path, property, "Number", containerName(value));
                 return null;
             }
-            if (schemaKeywords && value.isBoolean()) {
-                recordModelFailure(path, "Number", "");
-                return value;
-            }
             JsonNode number = value;
             if (value.isTextual()) {
                 try {
                     number = DecimalNode.valueOf(new BigDecimal(value.textValue().trim()));
                 } catch (NumberFormatException notANumber) {
+                    number = null;
+                }
+            }
+            if (!schemaKeywords) {
+                if (number == null) {
                     recordModelFailure(path, "Number", "");
                     return value;
                 }
+                return number;
             }
-            if (schemaKeywords && number.isNumber()) {
-                BigDecimal decimal = number.decimalValue();
-                if (shape.minimum() != null && decimal.compareTo(shape.minimum()) < 0) {
-                    recordModelFailure(path, keywordViolation("minimum"));
-                } else if (shape.maximum() != null && decimal.compareTo(shape.maximum()) > 0) {
-                    recordModelFailure(path, keywordViolation("maximum"));
-                }
+            handedOver.add(new Violation(path, "expected type: Number, found: String"));
+            if (number == null || !number.isNumber()) {
+                unconverted = true;
+                return value;
+            }
+            BigDecimal decimal = number.decimalValue();
+            if (shape.minimum() != null && decimal.compareTo(shape.minimum()) < 0) {
+                converted.add(new Violation(path, keywordViolation("minimum")));
+            } else if (shape.maximum() != null && decimal.compareTo(shape.maximum()) > 0) {
+                converted.add(new Violation(path, keywordViolation("maximum")));
             }
             return number;
         }
@@ -499,26 +548,30 @@ final class CfnPropertyTypes {
             }
             String length = lengthViolation(shape, value);
             if (length != null) {
-                recordModelFailure(path, length);
+                violation(path, length);
             } else if (shape.pattern() != null && !matchesPattern(shape.pattern(), value)) {
-                recordModelFailure(path, keywordViolation("pattern"));
+                violation(path, keywordViolation("pattern"));
             }
         }
 
         @Override
         void checkList(String path, Shape shape, JsonNode value) {
             if (schemaKeywords && shape.maxItems() != null && value.size() > shape.maxItems()) {
-                recordModelFailure(path, "expected maximum item count: " + shape.maxItems() + ", found: " + value.size());
+                violation(path, "expected maximum item count: " + shape.maxItems() + ", found: " + value.size());
             }
         }
 
-        private void recordModelFailure(String path, String expected, String hint) {
-            recordModelFailure(path, "expected type: " + expected + ", found: String" + hint);
+        /** A violation both of the properties as handed over and of the model they convert to. */
+        private void violation(String path, String message) {
+            Violation violation = new Violation(path, message);
+            handedOver.add(violation);
+            converted.add(violation);
         }
 
-        private void recordModelFailure(String path, String violation) {
+        private void recordModelFailure(String path, String expected, String hint) {
             if (modelFailure == null) {
-                modelFailure = modelValidation(pointer(path) + ": " + violation + ")");
+                modelFailure = modelValidation(pointer(path) + ": expected type: " + expected + ", found: String"
+                        + hint + ")");
             }
         }
     }
@@ -544,6 +597,7 @@ final class CfnPropertyTypes {
     static final class HandlerReader extends ShapeWalk {
 
         private final List<Violation> violations = new ArrayList<>();
+        private final List<Violation> groupedViolations = new ArrayList<>();
         private boolean unconverted;
         private boolean preserveEcsHandlerSemantics;
 
@@ -566,18 +620,17 @@ final class CfnPropertyTypes {
             JsonNode raw = props == null || props.isNull() ? JsonNodeFactory.instance.objectNode() : props;
             JsonNode read = read("", "", engine.omitNoValue(raw), shape);
             if (unconverted) {
-                throw modelValidation(String.join("\n", violations.stream().map(Violation::text).toList()) + ")");
+                throw listed(violations);
             }
-            List<Violation> groupedViolations = violations.stream().filter(Violation::grouped).toList();
             if (!groupedViolations.isEmpty()) {
-                throw modelValidation(grouped(groupedViolations));
+                throw grouped(groupedViolations);
             }
             return read;
         }
 
         @Override
         void mismatch(String path, String property, String expected, String found) {
-            record(new Violation(path, "expected type: " + expected + ", found: " + found, false), false);
+            record(path, "expected type: " + expected + ", found: " + found, false, false);
         }
 
         @Override
@@ -595,8 +648,7 @@ final class CfnPropertyTypes {
                     number = null;
                 }
             }
-            record(new Violation(path, "expected type: Integer, found: String" + INTEGER_RANGE_HINT, false),
-                    number != null);
+            record(path, "expected type: Integer, found: String" + INTEGER_RANGE_HINT, false, number != null);
             return number == null ? value : IntNode.valueOf(number);
         }
 
@@ -608,7 +660,7 @@ final class CfnPropertyTypes {
             }
             String text = value.asText().trim();
             Boolean flag = TRUE_TEXT.contains(text) ? Boolean.TRUE : FALSE_TEXT.contains(text) ? Boolean.FALSE : null;
-            record(new Violation(path, "expected type: Boolean, found: String", false), flag != null);
+            record(path, "expected type: Boolean, found: String", false, flag != null);
             return flag == null ? value : BooleanNode.valueOf(flag);
         }
 
@@ -625,10 +677,10 @@ final class CfnPropertyTypes {
             }
             String length = lengthViolation(shape, value);
             if (length != null) {
-                record(new Violation(path, length, true), true);
+                record(path, length, true, true);
             }
             if (shape.pattern() != null && !matchesPattern(shape.pattern(), value)) {
-                record(new Violation(path, keywordViolation("pattern"), true), true);
+                record(path, keywordViolation("pattern"), true, true);
             }
         }
 
@@ -649,7 +701,7 @@ final class CfnPropertyTypes {
                     }
                 }
                 if (absent) {
-                    record(new Violation(path, "required key [" + member + "] not found", true), true);
+                    record(path, "required key [" + member + "] not found", true, true);
                 }
             }
         }
@@ -672,65 +724,79 @@ final class CfnPropertyTypes {
             if (preserveEcsHandlerSemantics) {
                 return super.readUnknown(path, name, raw);
             }
-            record(new Violation(path, "extraneous key [" + name + "] is not permitted", false), false);
+            record(path, "extraneous key [" + name + "] is not permitted", false, false);
             return null;
         }
 
-        private void record(Violation violation, boolean converts) {
+        /**
+         * Records the violation {@code message} at {@code path}: one of the unconverted model, which is
+         * reported grouped too when {@code grouped}, and which leaves the value unconverted unless
+         * {@code converts}.
+         */
+        private void record(String path, String message, boolean grouped, boolean converts) {
+            Violation violation = new Violation(path, message);
             violations.add(violation);
+            if (grouped) {
+                groupedViolations.add(violation);
+            }
             unconverted |= !converts;
         }
+    }
 
-        /**
-         * The violations {@code leaves}, one or several, as the schema validator reports them: several
-         * are counted where their paths meet, and listed by that node's direct causes, a group of them
-         * under one member counted where its own paths meet.
-         */
-        private static String grouped(List<Violation> leaves) {
-            if (leaves.size() == 1) {
-                return leaves.getFirst().text() + ")";
-            }
-            String meeting = meeting(leaves);
-            StringBuilder message = new StringBuilder(pointer(meeting) + ": " + leaves.size()
-                    + " schema violations found)");
-            Map<String, List<Violation>> causes = new LinkedHashMap<>();
-            for (Violation leaf : leaves) {
-                String rest = leaf.path().equals(meeting) ? null
-                        : leaf.path().substring(meeting.isEmpty() ? 0 : meeting.length() + 1);
-                String cause = rest == null ? "#" + causes.size() : rest.split("/", 2)[0];
-                causes.computeIfAbsent(cause, key -> new ArrayList<>()).add(leaf);
-            }
-            for (List<Violation> cause : causes.values()) {
-                String at = cause.size() == 1 ? cause.getFirst().path() : meeting(cause);
-                String text = cause.size() == 1 ? cause.getFirst().text()
-                        : pointer(at) + ": " + cause.size() + " schema violations found";
-                message.append('\n').append(text).append(" (").append(pointer(at)).append(')');
-            }
-            return message.toString();
+    /** One violation of a resource handler's model validation, at {@code path} in the resource's properties. */
+    private record Violation(String path, String message) {
+
+        String text() {
+            return pointer(path) + ": " + message;
         }
+    }
 
-        /** The deepest path every one of {@code violations} lies under. */
-        private static String meeting(List<Violation> violations) {
-            String[] common = violations.getFirst().path().split("/");
-            int length = violations.getFirst().path().isEmpty() ? 0 : common.length;
-            for (Violation violation : violations) {
-                String[] segments = violation.path().isEmpty() ? new String[0] : violation.path().split("/");
-                int shared = 0;
-                while (shared < Math.min(length, segments.length) && common[shared].equals(segments[shared])) {
-                    shared++;
-                }
-                length = shared;
-            }
-            return String.join("/", List.of(common).subList(0, length));
+    /** The handler's failure for {@code violations} listed one per line, as it reports a model that does not convert. */
+    private static AwsException listed(List<Violation> violations) {
+        return modelValidation(String.join("\n", violations.stream().map(Violation::text).toList()) + ")");
+    }
+
+    /**
+     * The handler's failure for the violations {@code leaves}, one or several, as the schema validator
+     * reports them: several are counted where their paths meet, and listed by that node's direct
+     * causes, a group of them under one member counted where its own paths meet.
+     */
+    private static AwsException grouped(List<Violation> leaves) {
+        if (leaves.size() == 1) {
+            return modelValidation(leaves.getFirst().text() + ")");
         }
-
-        /** One violation of the model at {@code path}; schema keyword failures use grouped output. */
-        private record Violation(String path, String message, boolean grouped) {
-
-            String text() {
-                return pointer(path) + ": " + message;
-            }
+        String meeting = meeting(leaves);
+        StringBuilder message = new StringBuilder(pointer(meeting) + ": " + leaves.size()
+                + " schema violations found)");
+        Map<String, List<Violation>> causes = new LinkedHashMap<>();
+        for (Violation leaf : leaves) {
+            String rest = leaf.path().equals(meeting) ? null
+                    : leaf.path().substring(meeting.isEmpty() ? 0 : meeting.length() + 1);
+            String cause = rest == null ? "#" + causes.size() : rest.split("/", 2)[0];
+            causes.computeIfAbsent(cause, key -> new ArrayList<>()).add(leaf);
         }
+        for (List<Violation> cause : causes.values()) {
+            String at = cause.size() == 1 ? cause.getFirst().path() : meeting(cause);
+            String text = cause.size() == 1 ? cause.getFirst().text()
+                    : pointer(at) + ": " + cause.size() + " schema violations found";
+            message.append('\n').append(text).append(" (").append(pointer(at)).append(')');
+        }
+        return modelValidation(message.toString());
+    }
+
+    /** The deepest path every one of {@code violations} lies under. */
+    private static String meeting(List<Violation> violations) {
+        String[] common = violations.getFirst().path().split("/");
+        int length = violations.getFirst().path().isEmpty() ? 0 : common.length;
+        for (Violation violation : violations) {
+            String[] segments = violation.path().isEmpty() ? new String[0] : violation.path().split("/");
+            int shared = 0;
+            while (shared < Math.min(length, segments.length) && common[shared].equals(segments[shared])) {
+                shared++;
+            }
+            length = shared;
+        }
+        return String.join("/", List.of(common).subList(0, length));
     }
 
     /**

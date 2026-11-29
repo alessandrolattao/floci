@@ -159,6 +159,7 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
             throw invalid("Name must not be empty.");
         }
         CfnPropertyTypes.Reader types = new CfnPropertyTypes.Reader(ctx.engine()).checkingSchemaKeywords();
+        // DeliveryOptions before Tags, the order the handler reports their violations in.
         JsonNode readDeliveryOptions = types.readProperty(CONFIGURATION_SET_TYPE, resolved, DELIVERY_OPTIONS);
         JsonNode readTags = types.readProperty(CONFIGURATION_SET_TYPE, resolved, TAGS);
         refuseReservedTagKeys(readTags);

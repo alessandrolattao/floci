@@ -30,7 +30,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.awaitility.Awaitility.await;
@@ -233,14 +232,8 @@ class CloudFormationSesConfigurationSetIntegrationTest {
                 "{\"Name\": \"" + setName + "\", \"DeliveryOptions\": "
                         + options.replace("<pool>", stackName + "-no-such-pool") + "}")));
 
-        CfnStackWaits.awaitStatus(cfn, stackName, "ROLLBACK_COMPLETE");
-        String failure = CfnStackWaits.failedResourceReason(stackName);
+        String failure = refusedCreateReason(setName);
         assertTrue(failure.matches(reason.replace("<pool>", stackName + "-no-such-pool")), failure);
-        assertTrue(hasEvent("ConfigurationSet", "CREATE_FAILED"));
-        assertEquals("The following resource(s) failed to create: [ConfigurationSet]. Rollback requested by user.",
-                stackReason("ROLLBACK_IN_PROGRESS"));
-        assertThrows(NotFoundException.class,
-                () -> ses.getConfigurationSet(request -> request.configurationSetName(setName)));
     }
 
     static Stream<Arguments> refusedDeliveryOptions() {
@@ -392,13 +385,7 @@ class CloudFormationSesConfigurationSetIntegrationTest {
         cfn.createStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate(
                 "{\"Name\": \"" + setName + "\", \"Tags\": " + tags + "}")));
 
-        CfnStackWaits.awaitStatus(cfn, stackName, "ROLLBACK_COMPLETE");
-        assertEquals(reason, CfnStackWaits.failedResourceReason(stackName));
-        assertTrue(hasEvent("ConfigurationSet", "CREATE_FAILED"));
-        assertEquals("The following resource(s) failed to create: [ConfigurationSet]. Rollback requested by user.",
-                stackReason("ROLLBACK_IN_PROGRESS"));
-        assertThrows(NotFoundException.class,
-                () -> ses.getConfigurationSet(request -> request.configurationSetName(setName)));
+        assertEquals(reason, refusedCreateReason(setName));
     }
 
     static Stream<Arguments> refusedTags() {
@@ -409,7 +396,7 @@ class CloudFormationSesConfigurationSetIntegrationTest {
                 Arguments.of("[{\"Key\": \"Aws:x\", \"Value\": \"x\"}]", reserved),
                 Arguments.of("[{\"Key\": \"" + "k".repeat(129) + "\", \"Value\": \"x\"}]",
                         "Model validation failed (#/Tags/0/Key: expected maxLength: 128, actual: 129)"),
-                Arguments.of("[" + numberedTags(51) + "]",
+                Arguments.of("[" + SesConfigurationSetViolations.numberedTags(51) + "]",
                         "Model validation failed (#/Tags: expected maximum item count: 50, found: 51)"),
                 Arguments.of("[{\"Value\": \"x\"}]", "Model validation failed (#/Tags/0: required key [Key] not found)"),
                 Arguments.of("[{\"Key\": \"team\"}]",
@@ -424,6 +411,16 @@ class CloudFormationSesConfigurationSetIntegrationTest {
                 Arguments.of("[\"team\"]", "Model validation failed (#/Tags/0: expected type: JSONObject, found: String)"),
                 Arguments.of("[{\"Key\": {\"Name\": \"team\"}, \"Value\": \"x\"}]",
                         "Model validation failed (#/Tags/0/Key: expected type: String, found: JSONObject)"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("io.floci.aws.services.cloudformation.SesConfigurationSetViolations#severalViolations")
+    void severalViolationsFailTheCreateAsTheHandlerReportsThem(String members, String reason) {
+        String setName = stackName + "-many";
+        cfn.createStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate(
+                "{\"Name\": \"" + setName + "\", " + SesConfigurationSetViolations.members(members) + "}")));
+
+        assertEquals(reason, refusedCreateReason(setName));
     }
 
     @Test
@@ -447,7 +444,7 @@ class CloudFormationSesConfigurationSetIntegrationTest {
         assertEquals(Map.of("team", "mail", "env", "dev"), tags(setName));
 
         cfn.updateStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate(
-                tagged(setName, numberedTags(51)))));
+                tagged(setName, SesConfigurationSetViolations.numberedTags(51)))));
         CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
         assertEquals("Model validation failed (#/Tags: expected maximum item count: 50, found: 51)",
                 CfnStackWaits.failedResourceReason(stackName));
@@ -538,10 +535,18 @@ class CloudFormationSesConfigurationSetIntegrationTest {
         return "{\"Name\": \"" + setName + "\", \"Tags\": [" + tags + "]}";
     }
 
-    private static String numberedTags(int count) {
-        return IntStream.rangeClosed(1, count)
-                .mapToObj(i -> "{\"Key\": \"key" + i + "\", \"Value\": \"value" + i + "\"}")
-                .collect(Collectors.joining(", "));
+    /**
+     * The reason the stack's create failed with, once it has rolled back as AWS rolls back a create its
+     * set's handler refused, leaving no set.
+     */
+    private String refusedCreateReason(String setName) {
+        CfnStackWaits.awaitStatus(cfn, stackName, "ROLLBACK_COMPLETE");
+        assertTrue(hasEvent("ConfigurationSet", "CREATE_FAILED"));
+        assertEquals("The following resource(s) failed to create: [ConfigurationSet]. Rollback requested by user.",
+                stackReason("ROLLBACK_IN_PROGRESS"));
+        assertThrows(NotFoundException.class,
+                () -> ses.getConfigurationSet(request -> request.configurationSetName(setName)));
+        return CfnStackWaits.failedResourceReason(stackName);
     }
 
     private void assertRequireWithMaxDeliverySeconds300(String setName) {

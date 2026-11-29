@@ -227,6 +227,40 @@ class CfnPropertyTypesTest {
                         "#: extraneous key [Extra] is not permitted"));
     }
 
+    /**
+     * Several violations of an opted-in read, as an {@code AWS::SES::ConfigurationSet}'s handler reports
+     * them (measured in eu-west-1, 2026-11-29): grouped where their paths meet when every value converts,
+     * the members in a Java {@code HashMap}'s order of their names (Policy before Label); every violation
+     * of the values as handed over, one per line, when one does not convert, a number as a String and an
+     * unknown member at its object first; otherwise the first unknown member alone, at {@code #}.
+     */
+    @ParameterizedTest
+    @MethodSource("severalSchemaViolations")
+    void anOptedInReadReportsSeveralViolationsAsTheHandlerDoes(String config, String message) {
+        AwsException e = assertThrows(AwsException.class,
+                () -> readCheckingSchemaKeywords(config, "AWS::Test::Thing"));
+
+        assertEquals("InvalidRequest", e.getErrorCode());
+        assertEquals(message, e.getMessage());
+    }
+
+    static Stream<Arguments> severalSchemaViolations() {
+        return Stream.of(
+                Arguments.of("{\"Limits\": {\"Label\": \"abcde\", \"Policy\": \"BOGUS\"}}",
+                        "Model validation failed (#/Config/Limits: 2 schema violations found)\n"
+                                + "#/Config/Limits/Policy: failed validation constraint for keyword [pattern]"
+                                + " (#/Config/Limits/Policy)\n"
+                                + "#/Config/Limits/Label: expected maxLength: 4, actual: 5 (#/Config/Limits/Label)"),
+                Arguments.of("{\"Limits\": {\"Seconds\": 300, \"Policy\": {\"a\": 1}}}",
+                        "Model validation failed (#/Config/Limits/Policy: expected type: String, found: JSONObject\n"
+                                + "#/Config/Limits/Seconds: expected type: Number, found: String)"),
+                Arguments.of("{\"Limits\": {\"Seconds\": true, \"Extra\": \"x\"}}",
+                        "Model validation failed (#/Config/Limits: extraneous key [Extra] is not permitted\n"
+                                + "#/Config/Limits/Seconds: expected type: Number, found: String)"),
+                Arguments.of("{\"Limits\": {\"Policy\": \"BOGUS\", \"Other\": \"y\", \"Extra\": \"x\"}}",
+                        "Model validation failed (#: extraneous key [Extra] is not permitted)"));
+    }
+
     @Test
     void anOptedInReadTakesWhatTheUnanchoredPatternAndTheRangeAllow() {
         JsonNode read = readCheckingSchemaKeywords(

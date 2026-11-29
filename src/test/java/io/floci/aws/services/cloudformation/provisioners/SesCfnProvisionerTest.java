@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
+import io.floci.aws.services.cloudformation.SesConfigurationSetViolations;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.ses.SesConfigurationSetService;
 import io.floci.aws.services.ses.SesIdentityService;
@@ -15,6 +16,7 @@ import io.floci.aws.services.ses.model.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
@@ -1055,6 +1057,19 @@ class SesCfnProvisionerTest {
 
         assertEquals("InvalidRequest", failure.getErrorCode());
         assertEquals("Model validation failed (" + violation + ")", failure.getMessage());
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
+    @ParameterizedTest
+    @MethodSource("io.floci.aws.services.cloudformation.SesConfigurationSetViolations#severalViolations")
+    void severalViolationsFailModelValidationAsTheHandlerReportsThem(String members, String message) throws Exception {
+        JsonNode properties = props("{\"Name\": \"delivery\", " + SesConfigurationSetViolations.members(members) + "}");
+
+        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(
+                configurationSetResource(null), properties, ProvisionContexts.standalone(null, null)));
+
+        assertEquals("InvalidRequest", failure.getErrorCode());
+        assertEquals(message, failure.getMessage());
         verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
     }
 
