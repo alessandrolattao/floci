@@ -8,10 +8,34 @@ Its `main` is floci-io/floci's `main` plus commits that only add the fork's own 
 never go to floci-io/floci:
 
 - `FORK.md`, this file
+- `fork/aws-spend.sh`, the spend check before a measurement on AWS
 - `fork/precheck.sh`, the checks before a pull request
 - `fork/round.sh`, the round
 - `fork/suite.sh` and `fork/suite.Dockerfile`, the suite the round runs and its container
 - `.github/workflows/integration-image.yml`, the image
+
+## AWS measurements
+
+A fix matches what AWS does, measured on real AWS before the fix goes to floci-io/floci.
+Measurements on AWS cost at most 20 euro a month, and each one follows these rules:
+
+1. `fork/aws-spend.sh <profile> <estimated cost>` runs first, with the measurement's estimated cost,
+   and the measurement runs only when it exits 0.
+2. It uses the resources with no charge that show the behaviour (CloudFormation itself for `AWS::`
+   resource types, SES configuration sets, Lambda within the free tier), and its estimated cost is
+   stated.
+3. It deletes everything it creates, in a `finally` or a `trap`.
+4. Its script and its raw output stay in the local `pr-notes/measure/<topic>/`.
+5. Account ids and ARNs are replaced before anything goes public.
+
+`fork/aws-spend.sh` runs with the AWS CLI and GNU `date`. It confirms the profile's session with
+`aws sts get-caller-identity`, and an expired session stops it with "run the login first". It then
+makes one Cost Explorer `get-cost-and-usage` request, from the first day of the month (UTC) to
+tomorrow, `MONTHLY`, `UnblendedCost`, with no grouping: one request, which costs 0.01 USD. It prints
+the month-to-date cost and its currency, and that Cost Explorer's data can lag up to 24 hours. It
+exits non-zero when Cost Explorer does not answer, and when the month-to-date cost, plus the
+estimate when one is given, reaches 20 in the currency Cost Explorer reports (20 USD is under
+20 euro). It makes no other call, and creates no budget or alarm.
 
 ## Before a pull request
 
