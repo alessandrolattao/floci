@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.ses.SesConfigurationSetService;
 import io.floci.aws.services.ses.SesIdentityService;
@@ -153,15 +154,9 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
         if (explicitName != null && explicitName.isBlank()) {
             throw invalid("Name must not be empty.");
         }
-        JsonNode declaredDeliveryOptions = object(resolved, DELIVERY_OPTIONS, DELIVERY_OPTION_KEYS, ctx);
-        DeliveryOptions deliveryOptions = null;
-        if (declaredDeliveryOptions != null) {
-            ObjectNode readable = declaredDeliveryOptions.deepCopy();
-            if (readable.has(MAX_DELIVERY_SECONDS)) {
-                readable.set(MAX_DELIVERY_SECONDS, CfnPropertyTypes.wholeNumberFromText(readable.get(MAX_DELIVERY_SECONDS)));
-            }
-            deliveryOptions = SesV2Json.parseDeliveryOptions(readable);
-        }
+        JsonNode declaredDeliveryOptions = deliveryOptions(resolved, ctx);
+        DeliveryOptions deliveryOptions = declaredDeliveryOptions == null
+                ? null : SesV2Json.parseDeliveryOptions(declaredDeliveryOptions);
         boolean declaredReplacement = ctx.isUpdate()
                 && ctx.changes(CONFIGURATION_SET_TYPE, props).requiresReplacement();
         String name = declaredReplacement && explicitName == null
@@ -180,10 +175,18 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
         if (created) {
             ConfigurationSet configurationSet = new ConfigurationSet(name);
             configurationSet.setDeliveryOptions(deliveryOptions);
-            sesService.createConfigurationSet(configurationSet, ctx.region());
+            try {
+                sesService.createConfigurationSet(configurationSet, ctx.region());
+            } catch (AwsException refusal) {
+                throw sesRefusal(refusal);
+            }
         } else if (declaredDeliveryOptions != null || ctx.droppedProperties(resolved).contains(DELIVERY_OPTIONS)) {
             DeliveryOptions previous = configurationSets.get(name, ctx.region()).getDeliveryOptions();
-            sesService.setConfigurationSetDeliveryOptions(name, deliveryOptions, ctx.region());
+            try {
+                sesService.setConfigurationSetDeliveryOptions(name, deliveryOptions, ctx.region());
+            } catch (AwsException refusal) {
+                throw sesRefusal(refusal);
+            }
             ObjectNode snapshot = MAPPER.createObjectNode();
             snapshot.put("region", ctx.region());
             snapshot.set(DELIVERY_OPTIONS, MAPPER.valueToTree(previous));
@@ -191,6 +194,33 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
         }
         resource.setPhysicalId(name);
         ReplacementCleanup.record(resource, ctx, attributesBefore, replacing);
+    }
+
+    /**
+     * The template's {@code DeliveryOptions} as the resource handler hands them to SES: read against
+     * the resource schema, number text converted and checked as CloudFormation does, then a
+     * {@code MaxDeliverySeconds} with a fraction cut to its whole seconds (measured in eu-west-1,
+     * 2026-11-29: 450.5 and "450.5" are set as 450).
+     */
+    private ObjectNode deliveryOptions(JsonNode resolved, ProvisionContext ctx) {
+        CfnPropertyTypes.Reader types = new CfnPropertyTypes.Reader(ctx.engine()).checkingSchemaKeywords();
+        JsonNode read = types.readProperty(CONFIGURATION_SET_TYPE, resolved, DELIVERY_OPTIONS);
+        types.finish();
+        if (!(read instanceof ObjectNode options)) {
+            return null;
+        }
+        validateKeys(options, DELIVERY_OPTION_KEYS, DELIVERY_OPTIONS);
+        JsonNode seconds = options.get(MAX_DELIVERY_SECONDS);
+        if (seconds != null && seconds.isNumber()) {
+            options.put(MAX_DELIVERY_SECONDS, seconds.decimalValue().longValue());
+        }
+        return options;
+    }
+
+    /** A SES refusal as the resource handler reports it: SES's message and the SDK's description of the call. */
+    private static AwsException sesRefusal(AwsException refusal) {
+        return new AwsException(refusal.getErrorCode(), CloudFormationTemplateEngine.sdkV2ErrorMessage(
+                refusal.getMessage(), "SesV2", refusal.getHttpStatus()), refusal.getHttpStatus());
     }
 
     /** Puts back the delivery options an in-place update replaced, as they were before it. */

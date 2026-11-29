@@ -11,6 +11,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.stream.Stream;
 
@@ -32,7 +33,12 @@ class CfnPropertyTypesTest {
               "operations": {"AWS::Test::Thing": "AWS::Test::Thing"},
               "shapes": {
                 "AWS::Test::Thing": {"type": "structure", "members": {
-                  "Config": "AWS::Test::Thing/Config", "Pattern": "Json", "Ratio": "Double"}},
+                  "Config": "AWS::Test::Thing/Config", "Pattern": "Json", "Ratio": "Double",
+                  "Limits": "AWS::Test::Thing/Limits"}},
+                "AWS::Test::Thing/Limits": {"type": "structure", "members": {
+                  "Policy": "AWS::Test::Thing/Limits.Policy", "Seconds": "AWS::Test::Thing/Limits.Seconds"}},
+                "AWS::Test::Thing/Limits.Policy": {"type": "string", "pattern": "REQUIRE|OPTIONAL"},
+                "AWS::Test::Thing/Limits.Seconds": {"type": "double", "minimum": 300, "maximum": 50400},
                 "AWS::Test::Thing/Config": {"type": "structure", "members": {
                   "Headers": "AWS::Test::Thing/Config.Headers", "Count": "Integer",
                   "Children": "AWS::Test::Thing/Config.Children"}},
@@ -58,6 +64,8 @@ class CfnPropertyTypesTest {
                 CfnPropertyTypes.propertyShape("AWS::AutoScaling::LaunchConfiguration", "MetadataOptions"));
         assertEquals("AWS::ECS::TaskDefinition.ContainerDefinitions",
                 CfnPropertyTypes.propertyShape("AWS::ECS::TaskDefinition", "ContainerDefinitions"));
+        assertEquals("AWS::SES::ConfigurationSet/DeliveryOptions",
+                CfnPropertyTypes.propertyShape("AWS::SES::ConfigurationSet", "DeliveryOptions"));
     }
 
     @Test
@@ -87,10 +95,71 @@ class CfnPropertyTypesTest {
 
     @Test
     void aValueTheSchemaLeavesFreeIsResolvedAsItIs() {
-        JsonNode read = read("{\"Pattern\": {\"source\": [{\"Fn::Sub\": \"app\"}]}, \"Ratio\": \"half\"}",
-                "AWS::Test::Thing");
+        JsonNode read = read("{\"Pattern\": {\"source\": [{\"Fn::Sub\": \"app\"}]}}", "AWS::Test::Thing");
 
-        assertEquals(json("{\"Pattern\": {\"source\": [\"app\"]}, \"Ratio\": \"half\"}"), read);
+        assertEquals(json("{\"Pattern\": {\"source\": [\"app\"]}}"), read);
+    }
+
+    @Test
+    void numberTextIsReadAsTheNumberItSpellsOnceTrimmed() {
+        for (String text : new String[] {"300", "+300", " 300", "450.5"}) {
+            JsonNode read = read("{\"Ratio\": \"" + text + "\"}", "AWS::Test::Thing").path("Ratio");
+
+            assertTrue(read.isNumber(), text);
+            assertEquals(0, new BigDecimal(text.trim()).compareTo(read.decimalValue()), text);
+        }
+        assertEquals(json("{\"Ratio\": 0.5}"), read("{\"Ratio\": 0.5}", "AWS::Test::Thing"));
+    }
+
+    @Test
+    void textThatSpellsNoNumberFailsModelValidationAsAString() {
+        AwsException e = assertThrows(AwsException.class, () -> read("{\"Ratio\": \"abc\"}", "AWS::Test::Thing"));
+
+        assertEquals("InvalidRequest", e.getErrorCode());
+        assertEquals("Model validation failed (#/Config/Ratio: expected type: Number, found: String)", e.getMessage());
+    }
+
+    @Test
+    void schemaKeywordsAreLeftUncheckedUnlessTheProvisionerOptsIn() {
+        JsonNode read = read("{\"Limits\": {\"Policy\": \"BOGUS\", \"Seconds\": 299}}", "AWS::Test::Thing");
+
+        assertEquals(json("{\"Limits\": {\"Policy\": \"BOGUS\", \"Seconds\": 299}}"), read);
+    }
+
+    @ParameterizedTest
+    @MethodSource("schemaKeywordViolations")
+    void anOptedInReadFailsModelValidationOnTheSchemaKeyword(String limits, String message) {
+        AwsException e = assertThrows(AwsException.class,
+                () -> readCheckingSchemaKeywords("{\"Limits\": " + limits + "}", "AWS::Test::Thing"));
+
+        assertEquals("InvalidRequest", e.getErrorCode());
+        assertEquals(message, e.getMessage());
+    }
+
+    static Stream<Arguments> schemaKeywordViolations() {
+        String pattern = "Model validation failed (#/Config/Limits/Policy: failed validation constraint for keyword [pattern])";
+        String minimum = "Model validation failed (#/Config/Limits/Seconds: failed validation constraint for keyword [minimum])";
+        String maximum = "Model validation failed (#/Config/Limits/Seconds: failed validation constraint for keyword [maximum])";
+        return Stream.of(
+                Arguments.of("{\"Policy\": \"BOGUS\"}", pattern),
+                Arguments.of("{\"Policy\": 1}", pattern),
+                Arguments.of("{\"Seconds\": 299}", minimum),
+                Arguments.of("{\"Seconds\": 299.5}", minimum),
+                Arguments.of("{\"Seconds\": \"299\"}", minimum),
+                Arguments.of("{\"Seconds\": 50401}", maximum),
+                Arguments.of("{\"Seconds\": \"abc\"}",
+                        "Model validation failed (#/Config/Limits/Seconds: expected type: Number, found: String)"));
+    }
+
+    @Test
+    void anOptedInReadTakesWhatTheUnanchoredPatternAndTheRangeAllow() {
+        JsonNode read = readCheckingSchemaKeywords(
+                "{\"Limits\": {\"Policy\": \"REQUIRED\", \"Seconds\": \"50400\"}}", "AWS::Test::Thing");
+
+        assertEquals("REQUIRED", read.path("Limits").path("Policy").textValue());
+        assertEquals(0, BigDecimal.valueOf(50400).compareTo(read.path("Limits").path("Seconds").decimalValue()));
+        assertEquals(300, readCheckingSchemaKeywords("{\"Limits\": {\"Seconds\": 300}}", "AWS::Test::Thing")
+                .path("Limits").path("Seconds").intValue());
     }
 
     @Test
@@ -550,7 +619,14 @@ class CfnPropertyTypesTest {
     }
 
     private static JsonNode read(String value, String shape) {
-        CfnPropertyTypes.Reader reader = new CfnPropertyTypes.Reader(engine(), MODEL);
+        return read(new CfnPropertyTypes.Reader(engine(), MODEL), value, shape);
+    }
+
+    private static JsonNode readCheckingSchemaKeywords(String value, String shape) {
+        return read(new CfnPropertyTypes.Reader(engine(), MODEL).checkingSchemaKeywords(), value, shape);
+    }
+
+    private static JsonNode read(CfnPropertyTypes.Reader reader, String value, String shape) {
         JsonNode read = reader.read("Config", json(value), shape);
         reader.finish();
         return read;

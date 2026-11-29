@@ -9,17 +9,25 @@ import jakarta.inject.Inject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.cloudformation.CloudFormationClient;
 import software.amazon.awssdk.services.cloudformation.model.CloudFormationException;
 import software.amazon.awssdk.services.cloudformation.model.Parameter;
 import software.amazon.awssdk.services.cloudformation.model.Stack;
+import software.amazon.awssdk.services.cloudformation.model.StackEvent;
 import software.amazon.awssdk.services.sesv2.SesV2Client;
 import software.amazon.awssdk.services.sesv2.model.DeliveryOptions;
 import software.amazon.awssdk.services.sesv2.model.NotFoundException;
 import software.amazon.awssdk.services.sesv2.model.TlsPolicy;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -138,20 +146,16 @@ class CloudFormationSesConfigurationSetIntegrationTest {
     @Test
     void deliveryOptionsAreSetOnCreateAndUpdatedInPlaceUntilAnUpdateRemovesThem() {
         String setName = stackName + "-tls";
-        String pool = stackName + "-pool";
-        ses.createDedicatedIpPool(request -> request.poolName(pool));
-        dedicatedIpPool = pool;
 
         Stack created = CfnStackWaits.createStack(cfn, stackName, configurationSetTemplate("""
-                {"Name": "%s", "DeliveryOptions":
-                  {"TlsPolicy": "REQUIRE", "SendingPoolName": "%s", "MaxDeliverySeconds": 600}}
-                """.formatted(setName, dedicatedIpPool)), "CREATE_COMPLETE");
+                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "REQUIRE", "MaxDeliverySeconds": 300}}
+                """.formatted(setName)), "CREATE_COMPLETE");
 
         assertEquals(setName, created.outputs().getFirst().outputValue());
         DeliveryOptions options = deliveryOptions(setName);
         assertEquals(TlsPolicy.REQUIRE, options.tlsPolicy());
-        assertEquals(dedicatedIpPool, options.sendingPoolName());
-        assertEquals(600L, options.maxDeliverySeconds());
+        assertEquals(300L, options.maxDeliverySeconds());
+        assertNull(options.sendingPoolName());
 
         Stack updated = CfnStackWaits.updateStack(cfn, stackName, configurationSetTemplate("""
                 {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "OPTIONAL"}}
@@ -160,28 +164,132 @@ class CloudFormationSesConfigurationSetIntegrationTest {
         assertEquals(setName, updated.outputs().getFirst().outputValue());
         options = deliveryOptions(setName);
         assertEquals(TlsPolicy.OPTIONAL, options.tlsPolicy());
-        assertNull(options.sendingPoolName());
         assertNull(options.maxDeliverySeconds());
+        assertNull(options.sendingPoolName());
 
         CfnStackWaits.updateStack(cfn, stackName,
                 configurationSetTemplate("{\"Name\": \"" + setName + "\"}"), "UPDATE_COMPLETE");
 
-        assertNull(deliveryOptions(setName));
+        assertNoDeliveryOption(setName);
     }
 
     @Test
-    void inPlaceDeliveryOptionsUpdateRollsBackAfterADependentResourceFails() {
-        String setName = stackName + "-tls";
+    void deliveryOptionsNameAnExistingDedicatedIpPool() {
+        String setName = stackName + "-pool";
+        String pool = stackName + "-pool";
+        ses.createDedicatedIpPool(request -> request.poolName(pool));
+        dedicatedIpPool = pool;
+
         CfnStackWaits.createStack(cfn, stackName, configurationSetTemplate("""
-                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "REQUIRE"}}
+                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "REQUIRE", "SendingPoolName": "%s"}}
+                """.formatted(setName, pool)), "CREATE_COMPLETE");
+
+        DeliveryOptions options = deliveryOptions(setName);
+        assertEquals(TlsPolicy.REQUIRE, options.tlsPolicy());
+        assertEquals(pool, options.sendingPoolName());
+    }
+
+    @Test
+    void maxDeliverySecondsCloudFormationReadsAsANumberIsSetAsItsWholeSeconds() {
+        Map<String, String> written = new LinkedHashMap<>();
+        written.put("text", "\"300\"");
+        written.put("spaced", "\" 300\"");
+        written.put("signed", "\"+300\"");
+        written.put("fraction-text", "\"450.5\"");
+        written.put("fraction", "450.5");
+        written.put("parameter", "{\"Ref\": \"Seconds\"}");
+        StringBuilder resources = new StringBuilder();
+        for (Map.Entry<String, String> set : written.entrySet()) {
+            resources.append(resources.isEmpty() ? "" : ",").append("""
+                    "%s": {"Type": "AWS::SES::ConfigurationSet",
+                      "Properties": {"Name": "%s", "DeliveryOptions": {"MaxDeliverySeconds": %s}}}
+                    """.formatted(set.getKey().replace("-", ""), stackName + "-" + set.getKey(), set.getValue()));
+        }
+        String template = """
+                {"Parameters": {"Seconds": {"Type": "Number"}}, "Resources": {%s}}
+                """.formatted(resources);
+
+        cfn.createStack(request -> request.stackName(stackName).templateBody(template)
+                .parameters(Parameter.builder().parameterKey("Seconds").parameterValue("600").build()));
+        CfnStackWaits.awaitStatus(cfn, stackName, "CREATE_COMPLETE");
+
+        Map<String, Long> set = new LinkedHashMap<>();
+        for (String key : written.keySet()) {
+            set.put(key, deliveryOptions(stackName + "-" + key).maxDeliverySeconds());
+        }
+        assertEquals(Map.of("text", 300L, "spaced", 300L, "signed", 300L, "fraction-text", 450L, "fraction", 450L,
+                "parameter", 600L), set);
+    }
+
+    @ParameterizedTest
+    @MethodSource("refusedDeliveryOptions")
+    void deliveryOptionsAwsRefusesFailTheCreateWithItsMessage(String options, String reason) {
+        String setName = stackName + "-tls";
+        cfn.createStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate(
+                "{\"Name\": \"" + setName + "\", \"DeliveryOptions\": "
+                        + options.replace("<pool>", stackName + "-no-such-pool") + "}")));
+
+        CfnStackWaits.awaitStatus(cfn, stackName, "ROLLBACK_COMPLETE");
+        String failure = CfnStackWaits.failedResourceReason(stackName);
+        assertTrue(failure.matches(reason.replace("<pool>", stackName + "-no-such-pool")), failure);
+        assertTrue(hasEvent("ConfigurationSet", "CREATE_FAILED"));
+        assertEquals("The following resource(s) failed to create: [ConfigurationSet]. Rollback requested by user.",
+                stackReason("ROLLBACK_IN_PROGRESS"));
+        assertThrows(NotFoundException.class,
+                () -> ses.getConfigurationSet(request -> request.configurationSetName(setName)));
+    }
+
+    static Stream<Arguments> refusedDeliveryOptions() {
+        String sdkCall = " \\(Service: SesV2, Status Code: 400, Request ID: [0-9a-f-]{36}\\) \\(SDK Attempt Count: 1\\)";
+        return Stream.of(
+                Arguments.of("{\"TlsPolicy\": \"BOGUS\"}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/TlsPolicy: failed validation constraint for keyword [pattern])")),
+                Arguments.of("{\"MaxDeliverySeconds\": 299}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [minimum])")),
+                Arguments.of("{\"MaxDeliverySeconds\": 299.5}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [minimum])")),
+                Arguments.of("{\"MaxDeliverySeconds\": 50401}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [maximum])")),
+                Arguments.of("{\"MaxDeliverySeconds\": \"abc\"}", Pattern.quote("Model validation failed "
+                        + "(#/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String)")),
+                Arguments.of("{\"SendingPoolName\": \"<pool>\"}", "SendingPool <<pool>> doesn't exist" + sdkCall),
+                Arguments.of("{\"TlsPolicy\": \"REQUIRED\"}", "1 validation error detected: Value at '[A-Za-z.]+' "
+                        + "failed to satisfy constraint: Member must satisfy enum value set: \\[OPTIONAL, REQUIRE\\]"
+                        + sdkCall));
+    }
+
+    @Test
+    void failedUpdatesLeaveTheDeliveryOptionsTheSetHadBefore() {
+        String setName = stackName + "-tls";
+        String pool = stackName + "-no-such-pool";
+        CfnStackWaits.createStack(cfn, stackName, configurationSetTemplate("""
+                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "REQUIRE", "MaxDeliverySeconds": 300}}
                 """.formatted(setName)), "CREATE_COMPLETE");
 
         updateWithDependentFailure("""
-                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "OPTIONAL"}}
+                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "OPTIONAL", "MaxDeliverySeconds": 600}}
                 """.formatted(setName));
-
         CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
-        assertEquals(TlsPolicy.REQUIRE, deliveryOptions(setName).tlsPolicy());
+        assertRequireWithMaxDeliverySeconds300(setName);
+
+        cfn.updateStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate("""
+                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "BOGUS"}}
+                """.formatted(setName))));
+        CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
+        assertEquals("Model validation failed (#/DeliveryOptions/TlsPolicy: failed validation constraint for keyword "
+                + "[pattern])", CfnStackWaits.failedResourceReason(stackName));
+        assertEquals("The following resource(s) failed to update: [ConfigurationSet].",
+                stackReason("UPDATE_ROLLBACK_IN_PROGRESS"));
+        assertRequireWithMaxDeliverySeconds300(setName);
+
+        cfn.updateStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate("""
+                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "OPTIONAL", "SendingPoolName": "%s"}}
+                """.formatted(setName, pool))));
+        CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
+        String failure = CfnStackWaits.failedResourceReason(stackName);
+        assertTrue(failure.matches(Pattern.quote("SendingPool <" + pool + "> doesn't exist") + " \\(Service: SesV2, "
+                + "Status Code: 400, Request ID: [0-9a-f-]{36}\\) \\(SDK Attempt Count: 1\\)"), failure);
+        assertRequireWithMaxDeliverySeconds300(setName);
     }
 
     @Test
@@ -211,43 +319,39 @@ class CloudFormationSesConfigurationSetIntegrationTest {
         cfn.updateStack(request -> request.stackName(stackName).templateBody(template)
                 .parameters(Parameter.builder().parameterKey("Strict").parameterValue("false").build()));
         CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_COMPLETE");
-        assertNull(deliveryOptions(setName));
+        assertNoDeliveryOption(setName);
     }
 
-    @Test
-    void maxDeliverySecondsFromANumberParameterIsApplied() {
-        String setName = stackName + "-tls";
-        String template = """
-                {
-                  "Parameters": {"Seconds": {"Type": "Number"}},
-                  "Resources": {
-                    "ConfigurationSet": {
-                      "Type": "AWS::SES::ConfigurationSet",
-                      "Properties": {"Name": "%s", "DeliveryOptions": {"MaxDeliverySeconds": {"Ref": "Seconds"}}}
-                    }
-                  }
-                }
-                """.formatted(setName);
-
-        cfn.createStack(request -> request.stackName(stackName).templateBody(template)
-                .parameters(Parameter.builder().parameterKey("Seconds").parameterValue("900").build()));
-        CfnStackWaits.awaitStatus(cfn, stackName, "CREATE_COMPLETE");
-
-        assertEquals(900L, deliveryOptions(setName).maxDeliverySeconds());
+    private void assertRequireWithMaxDeliverySeconds300(String setName) {
+        DeliveryOptions options = deliveryOptions(setName);
+        assertEquals(TlsPolicy.REQUIRE, options.tlsPolicy());
+        assertEquals(300L, options.maxDeliverySeconds());
+        assertNull(options.sendingPoolName());
     }
 
-    @Test
-    void invalidTlsPolicyFailsTheStackWithTheSesV2Validation() {
-        String setName = stackName + "-tls";
-        cfn.createStack(request -> request.stackName(stackName).templateBody(configurationSetTemplate("""
-                {"Name": "%s", "DeliveryOptions": {"TlsPolicy": "STRICT"}}
-                """.formatted(setName))));
+    /** No delivery option set, whether the read leaves DeliveryOptions out or, as AWS does, answers {}. */
+    private void assertNoDeliveryOption(String setName) {
+        DeliveryOptions options = deliveryOptions(setName);
+        if (options != null) {
+            assertNull(options.tlsPolicy());
+            assertNull(options.sendingPoolName());
+            assertNull(options.maxDeliverySeconds());
+        }
+    }
 
-        CfnStackWaits.awaitStatus(cfn, stackName, "ROLLBACK_COMPLETE");
-        assertTrue(CfnStackWaits.failedResourceReason(stackName).contains("Value at 'tlsPolicy' failed to "
-                + "satisfy constraint: Member must satisfy enum value set: [OPTIONAL, REQUIRE]"));
-        assertThrows(NotFoundException.class,
-                () -> ses.getConfigurationSet(request -> request.configurationSetName(setName)));
+    private boolean hasEvent(String logicalId, String status) {
+        return cfn.describeStackEvents(request -> request.stackName(stackName)).stackEvents().stream()
+                .anyMatch(event -> logicalId.equals(event.logicalResourceId())
+                        && status.equals(event.resourceStatusAsString()));
+    }
+
+    /** The reason on the stack's own newest event with {@code status}. */
+    private String stackReason(String status) {
+        return cfn.describeStackEvents(request -> request.stackName(stackName)).stackEvents().stream()
+                .filter(event -> stackName.equals(event.logicalResourceId())
+                        && status.equals(event.resourceStatusAsString()))
+                .map(StackEvent::resourceStatusReason)
+                .findFirst().orElse(null);
     }
 
     private DeliveryOptions deliveryOptions(String setName) {

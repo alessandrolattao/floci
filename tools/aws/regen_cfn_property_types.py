@@ -18,7 +18,9 @@ any JSON type there, a string in the published schema), so they are not used.
 The output has the request shapes' layout, so `RequestShapeModel` reads it: `operations` names each
 resource type's properties shape, and `shapes` holds a `structure` for an object with properties
 (with `required` when the schema requires some of them), a `list`, a `map` for an object keyed by pattern, `string`, `integer`, `boolean` or `double`, and
-`json` for anything else (a free-form object, a value of several types), which is not checked.
+`json` for anything else (a free-form object, a value of several types), which is not checked. A
+`string` keeps the schema's `minLength`, `maxLength` and `pattern`, and a `double` its `minimum` and
+`maximum`.
 
 The archive is live rather than a pinned dependency and keeps no older copy, so, as with
 `regen_iam_authorized_actions.py`:
@@ -58,12 +60,14 @@ RESOURCE_TYPES = ["AWS::AutoScaling::LaunchConfiguration", "AWS::DSQL::Cluster",
                   "AWS::EMRContainers::VirtualCluster", "AWS::EMRServerless::Application",
                   "AWS::Events::Connection", "AWS::Events::Rule",
                   "AWS::Lambda::Function", "AWS::Lambda::LayerVersion",
-                  "AWS::SES::ConfigurationSetEventDestination"]
+                  "AWS::SES::ConfigurationSet", "AWS::SES::ConfigurationSetEventDestination"]
 
 # The shared shape each unconstrained scalar body is written as, inline; a definition keeps its own name.
 SCALAR_SHAPES = {"string": "String", "integer": "Integer", "boolean": "Boolean", "double": "Double", "json": "Json"}
 SCHEMA_SCALARS = {"string": "string", "integer": "integer", "boolean": "boolean", "number": "double"}
 SHAPE_TYPES = {"structure", "list", "map", *SCALAR_SHAPES}
+# The schema constraints a scalar keeps, which a resource handler's model validation checks.
+SCALAR_CONSTRAINTS = {"string": ("minLength", "maxLength", "pattern"), "number": ("minimum", "maximum")}
 
 # Types the provisioners rely on, each measured on CloudFormation: (shape, member) -> member shape,
 # and for a list or a map the shape of its items or values.
@@ -81,6 +85,10 @@ ANCHORS = {
     ("AWS::ECS::TaskDefinition/ContainerDefinition", "Memory"): "Integer",
     ("AWS::ECS::TaskDefinition/ContainerDefinition", "Essential"): "Boolean",
     ("AWS::ECS::TaskDefinition/KernelCapabilities", "Add"): ["String"],
+    ("AWS::SES::ConfigurationSet/DeliveryOptions", "TlsPolicy"): "AWS::SES::ConfigurationSet/DeliveryOptions.TlsPolicy",
+    ("AWS::SES::ConfigurationSet/DeliveryOptions", "SendingPoolName"): "String",
+    ("AWS::SES::ConfigurationSet/DeliveryOptions", "MaxDeliverySeconds"):
+        "AWS::SES::ConfigurationSet/DeliveryOptions.MaxDeliverySeconds",
     ("AWS::SES::ConfigurationSetEventDestination/EventDestination", "Enabled"): "Boolean",
     ("AWS::SES::ConfigurationSetEventDestination/EventDestination", "MatchingEventTypes"): ["String"],
 }
@@ -184,10 +192,9 @@ def body_of(schema: dict, resource_type: str, name: str, node: dict, shapes: dic
         member = shape_for(schema, resource_type, f"{name}[]", items, shapes) if isinstance(items, dict) else "Json"
         return {"type": "list", "member": member}
     body = {"type": SCHEMA_SCALARS.get(kind, "json")}
-    if kind == "string":
-        for constraint in ("minLength", "maxLength", "pattern"):
-            if constraint in node:
-                body[constraint] = node[constraint]
+    for constraint in SCALAR_CONSTRAINTS.get(kind, ()):
+        if constraint in node:
+            body[constraint] = node[constraint]
     return body
 
 

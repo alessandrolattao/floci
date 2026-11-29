@@ -13,6 +13,8 @@ import io.floci.aws.services.ses.model.DeliveryOptions;
 import io.floci.aws.services.ses.model.Identity;
 import io.floci.aws.services.ses.model.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 
 import java.util.HashMap;
@@ -757,16 +759,63 @@ class SesCfnProvisionerTest {
                 eq("us-east-1"));
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "\"300\"   | 300", "\"+300\"  | 300", "\" 300\"  | 300", "\"450.5\" | 450", "450.5     | 450"})
+    void maxDeliverySecondsCloudFormationReadsAsANumberIsSetAsItsWholeSeconds(String written, long set)
+            throws Exception {
+        provisioner.provision(configurationSetResource(null), props("""
+                {"Name": "delivery", "DeliveryOptions": {"MaxDeliverySeconds": %s}}
+                """.formatted(written)), context(null));
+
+        verify(ses).createConfigurationSet(
+                argThat(created -> Long.valueOf(set).equals(created.getDeliveryOptions().getMaxDeliverySeconds())),
+                eq("us-east-1"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "{\"TlsPolicy\": \"BOGUS\"}         | #/DeliveryOptions/TlsPolicy: failed validation constraint for keyword [pattern]",
+        "{\"TlsPolicy\": 1}               | #/DeliveryOptions/TlsPolicy: failed validation constraint for keyword [pattern]",
+        "{\"MaxDeliverySeconds\": 299}    | #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [minimum]",
+        "{\"MaxDeliverySeconds\": 299.5}  | #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [minimum]",
+        "{\"MaxDeliverySeconds\": 50401}  | #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [maximum]",
+        "{\"MaxDeliverySeconds\": \"abc\"}  | #/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String"})
+    void deliveryOptionsTheSchemaRefusesFailModelValidationBeforeCreation(String options, String violation)
+            throws Exception {
+        JsonNode properties = props("{\"Name\": \"delivery\", \"DeliveryOptions\": " + options + "}");
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
+
+        assertEquals("InvalidRequest", failure.getErrorCode());
+        assertEquals("Model validation failed (" + violation + ")", failure.getMessage());
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
     @Test
-    void maxDeliverySecondsTextThatIsNoWholeNumberFailsAsTheSesV2ParseSays() throws Exception {
-        JsonNode properties = props("{\"Name\":\"delivery\",\"DeliveryOptions\":{\"MaxDeliverySeconds\":\"4.5\"}}");
+    void aTlsPolicyTheUnanchoredPatternTakesIsLeftToSes() throws Exception {
+        provisioner.provision(configurationSetResource(null), props("""
+                {"Name": "delivery", "DeliveryOptions": {"TlsPolicy": "REQUIRED"}}
+                """), context(null));
+
+        verify(ses).createConfigurationSet(
+                argThat(created -> "REQUIRED".equals(created.getDeliveryOptions().getTlsPolicy())), eq("us-east-1"));
+    }
+
+    @Test
+    void sesRefusalOfTheCreateCarriesTheSdkDescriptionOfTheCall() throws Exception {
+        doThrow(new AwsException("BadRequestException", "SendingPool <missing> doesn't exist", 400))
+                .when(ses).createConfigurationSet(any(ConfigurationSet.class), eq("us-east-1"));
+        JsonNode properties = props("{\"Name\":\"delivery\",\"DeliveryOptions\":{\"SendingPoolName\":\"missing\"}}");
 
         AwsException failure = assertThrows(AwsException.class,
                 () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
 
         assertEquals("BadRequestException", failure.getErrorCode());
-        assertEquals("MaxDeliverySeconds must be a number.", failure.getMessage());
-        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+        assertEquals(400, failure.getHttpStatus());
+        assertTrue(failure.getMessage().matches("SendingPool <missing> doesn't exist \\(Service: SesV2, Status Code: 400, "
+                + "Request ID: [0-9a-f-]{36}\\) \\(SDK Attempt Count: 1\\)"), failure.getMessage());
     }
 
     @Test
@@ -887,12 +936,13 @@ class SesCfnProvisionerTest {
         storedDeliveryOptions("delivery", "REQUIRE");
         doThrow(new AwsException("BadRequestException", "invalid", 400))
                 .when(ses).setConfigurationSetDeliveryOptions(eq("delivery"), any(), eq("us-east-1"));
-        JsonNode bogus = props("{\"Name\":\"delivery\",\"DeliveryOptions\":{\"TlsPolicy\":\"BOGUS\"}}");
+        JsonNode bogus = props("{\"Name\":\"delivery\",\"DeliveryOptions\":{\"TlsPolicy\":\"REQUIRED\"}}");
         ProvisionContext update = deliveryOptionsUpdateContext("REQUIRE");
 
         AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(resource, bogus, update));
 
-        assertEquals("invalid", failure.getMessage());
+        assertTrue(failure.getMessage().startsWith("invalid (Service: SesV2, Status Code: 400, Request ID: "),
+                failure.getMessage());
         assertFalse(provisioner.retainsFailedUpdateState(resource));
         assertFalse(provisioner.completeUpdate(resource).applicable());
     }
@@ -908,18 +958,6 @@ class SesCfnProvisionerTest {
 
         assertEquals("ValidationError", failure.getErrorCode());
         assertEquals("DeliveryOptions has unsupported property SharedPoolDeliveryMode.", failure.getMessage());
-        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
-    }
-
-    @Test
-    void deliveryOptionsOfTheWrongTypeAreRefusedAsTheSesV2ApiRefusesThem() throws Exception {
-        JsonNode properties = props("{\"Name\":\"delivery\",\"DeliveryOptions\":{\"TlsPolicy\":1}}");
-
-        AwsException failure = assertThrows(AwsException.class,
-                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
-
-        assertEquals("BadRequestException", failure.getErrorCode());
-        assertEquals("TlsPolicy must be a JSON string.", failure.getMessage());
         verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
     }
 
@@ -991,6 +1029,7 @@ class SesCfnProvisionerTest {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolveNode(any())).thenAnswer(call -> call.getArgument(0));
         when(engine.resolveNodeOmittingNoValue(any())).thenAnswer(call -> call.getArgument(0));
+        when(engine.omitNoValue(any())).thenAnswer(call -> call.getArgument(0));
         return new ProvisionContext(engine, "us-east-1", "000000000000", "ses-stack", priorPhysicalId);
     }
 

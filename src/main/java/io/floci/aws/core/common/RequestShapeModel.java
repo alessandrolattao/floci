@@ -3,6 +3,7 @@ package io.floci.aws.core.common;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -23,10 +24,10 @@ public record RequestShapeModel(Map<String, String> operations, Map<String, Shap
 
     /**
      * One shape: its type, the shape of each structure member and the members it requires, or the
-     * list element or map value shape, and any string constraints the vendor retains.
+     * list element or map value shape, and any string or number constraints the vendor retains.
      */
     public record Shape(String type, Map<String, String> members, String element, List<String> required,
-            Integer minLength, Integer maxLength, String pattern) {
+            Integer minLength, Integer maxLength, String pattern, BigDecimal minimum, BigDecimal maximum) {
     }
 
     /** The vendored resource {@code name}; {@code description} names it in a failure. */
@@ -49,7 +50,9 @@ public record RequestShapeModel(Map<String, String> operations, Map<String, Shap
                     element, List.copyOf(required),
                     node.hasNonNull("minLength") ? node.get("minLength").asInt() : null,
                     node.hasNonNull("maxLength") ? node.get("maxLength").asInt() : null,
-                    node.hasNonNull("pattern") ? node.get("pattern").asText() : null));
+                    node.hasNonNull("pattern") ? node.get("pattern").asText() : null,
+                    node.hasNonNull("minimum") ? node.get("minimum").decimalValue() : null,
+                    node.hasNonNull("maximum") ? node.get("maximum").decimalValue() : null));
         }
         return new RequestShapeModel(Map.copyOf(operations), Map.copyOf(shapes));
     }

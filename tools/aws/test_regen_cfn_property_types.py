@@ -20,7 +20,8 @@ SCHEMA = {
             "Children": {"type": "array", "items": {"$ref": "#/definitions/Target"}},
         }},
         "Retry": {"type": "object", "properties": {
-            "Attempts": {"type": "integer"}, "Enabled": {"type": "boolean"}, "Ratio": {"type": "number"}}},
+            "Attempts": {"type": "integer", "minimum": 0}, "Enabled": {"type": "boolean"}, "Ratio": {"type": "number"},
+            "Seconds": {"type": "number", "minimum": 300, "maximum": 50400}}},
     },
     "properties": {
         "Name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z]+$"},
@@ -59,7 +60,8 @@ def test_each_schema_type_becomes_a_shape(monkeypatch):
     assert shapes["AWS::Test::Thing/Target.Headers"] == {"type": "map", "value": "String"}
     assert shapes["AWS::Test::Thing/Target.Children"] == {"type": "list", "member": "AWS::Test::Thing/Target"}
     assert shapes["AWS::Test::Thing/Retry"] == {"type": "structure", "members": {
-        "Attempts": "Integer", "Enabled": "Boolean", "Ratio": "Double"}}
+        "Attempts": "Integer", "Enabled": "Boolean", "Ratio": "Double", "Seconds": "AWS::Test::Thing/Retry.Seconds"}}
+    assert shapes["AWS::Test::Thing/Retry.Seconds"] == {"type": "double", "minimum": 300, "maximum": 50400}
     assert shapes["AWS::Test::Thing.Tags[]"] == {"type": "structure", "members": {"Key": "String"}}
     for name, kind in [("String", "string"), ("Integer", "integer"), ("Boolean", "boolean"), ("Double", "double"),
                        ("Json", "json")]:
@@ -87,6 +89,17 @@ def test_ses_event_destination_shape_preserves_nested_schema_constraints():
     assert destination["members"]["MatchingEventTypes"] == f"{type_name}/EventDestination.MatchingEventTypes"
     assert shapes[f"{type_name}/SnsDestination"]["required"] == ["TopicARN"]
     assert shapes[f"{type_name}/KinesisFirehoseDestination"]["required"] == ["IAMRoleARN", "DeliveryStreamARN"]
+
+
+def test_ses_configuration_set_delivery_options_keep_their_schema_constraints():
+    doc = json.loads(r.OUTPUT.read_text(encoding="utf-8"))
+    type_name = "AWS::SES::ConfigurationSet"
+    shapes = doc["shapes"]
+    options = shapes[shapes[doc["operations"][type_name]]["members"]["DeliveryOptions"]]
+
+    assert shapes[options["members"]["TlsPolicy"]] == {"type": "string", "pattern": "REQUIRE|OPTIONAL"}
+    assert options["members"]["SendingPoolName"] == "String"
+    assert shapes[options["members"]["MaxDeliverySeconds"]] == {"type": "double", "minimum": 300, "maximum": 50400}
 
 
 def test_validate_names_a_missing_shape_and_a_broken_anchor():
