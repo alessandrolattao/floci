@@ -625,8 +625,7 @@ public class EmrCfnProvisioner implements CfnResourceProvisioner {
 
     /** The cluster {@code id}, failing as an update of one that has terminated, or is gone, fails. */
     private EmrCluster liveCluster(String id) {
-        AwsException notFound = new AwsException("NotFound",
-                "Resource of type '" + CLUSTER + "' with identifier '" + id + "' was not found.", 404);
+        AwsException notFound = CfnExceptions.notFound(CLUSTER, id);
         EmrCluster cluster;
         try {
             cluster = emrService.describeCluster(id);
@@ -747,7 +746,7 @@ public class EmrCfnProvisioner implements CfnResourceProvisioner {
             liveCluster(clusterId);
             EmrInstanceGroup live = emrService.listInstanceGroups(clusterId).stream()
                     .filter(group -> id.equals(group.getId())).findFirst()
-                    .orElseThrow(() -> notFound(INSTANCE_GROUP, id));
+                    .orElseThrow(() -> CfnExceptions.notFound(INSTANCE_GROUP, id));
             JsonNode lastPolicy = CfnRollback.updateSnapshot(r, GROUP_POLICY_ATTR);
             int count = template.path("InstanceCount").asInt();
             ObjectNode snapshot = MAPPER.createObjectNode();
@@ -813,7 +812,7 @@ public class EmrCfnProvisioner implements CfnResourceProvisioner {
             liveCluster(clusterId);
             EmrInstanceFleet live = emrService.listInstanceFleets(clusterId).stream()
                     .filter(fleet -> id.equals(fleet.getId())).findFirst()
-                    .orElseThrow(() -> notFound(INSTANCE_FLEET, id));
+                    .orElseThrow(() -> CfnExceptions.notFound(INSTANCE_FLEET, id));
             ArrayNode configs = changed(changes, "InstanceTypeConfigs") && template.has("InstanceTypeConfigs")
                     ? apiInstanceTypeConfigs(template.get("InstanceTypeConfigs")) : null;
             JsonNode resize = changed(changes, "ResizeSpecifications") ? template.get("ResizeSpecifications") : null;
@@ -996,11 +995,6 @@ public class EmrCfnProvisioner implements CfnResourceProvisioner {
             throw new AwsException("InvalidRequest",
                     name + " is a ReadOnly property which cannot be specified in the template", 400);
         }
-    }
-
-    private static AwsException notFound(String type, String id) {
-        return new AwsException("NotFound", "Resource of type '" + type + "' with identifier '" + id
-                + "' was not found.", 404);
     }
 
     /**
