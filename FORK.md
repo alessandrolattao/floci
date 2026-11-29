@@ -41,10 +41,10 @@ estimate when one is given, reaches 20 in the currency Cost Explorer reports (20
 
 `fork/precheck.sh` checks what a branch changes against `upstream/main`, for the mistakes a tool
 can find, then prints the checklist below, which the pull request body answers. It runs in the
-branch's checkout, where `upstream` is floci-io/floci, with `git`, `curl` and Java. A
-branch cut from `upstream/main` does not carry the fork's files: run the script from the fork's
-clone, `<clone>/fork/precheck.sh`. Its first run downloads the Checkstyle CLI at `pom.xml`'s
-version into `${XDG_CACHE_HOME:-$HOME/.cache}/floci-precheck/`.
+branch's checkout, where `upstream` is floci-io/floci, with bash 4.4 or later, `git`, `curl` and
+Java. A branch cut from `upstream/main` does not carry the fork's files: run the script from the
+fork's clone, `<clone>/fork/precheck.sh`. Its first run downloads the Checkstyle CLI at
+`pom.xml`'s version into `${XDG_CACHE_HOME:-$HOME/.cache}/floci-precheck/`.
 
 It fetches `upstream`'s `main` and reads the branch's commits from their merge base with
 `upstream/main` (`git diff upstream/main...HEAD`), so a branch behind `upstream/main` is not
@@ -101,7 +101,7 @@ never merged on the fork. It leaves the integration when its pull request on the
 ## The round
 
 `fork/round.sh` builds the integration from scratch. It runs in a clone where `origin` is this
-fork and `upstream` is floci-io/floci, with `gh` logged in and Docker running:
+fork and `upstream` is floci-io/floci, with bash 4.4 or later, `gh` logged in and Docker running:
 
 1. fetches `upstream` and `origin`
 2. disables on the fork every workflow that is not the fork's own (today only
