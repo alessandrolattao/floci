@@ -440,11 +440,13 @@ public class EmbeddedDnsServer {
      *
      * <p>A forwarding rule associated with the querying VPC is then applied before Floci resolves
      * the name from a record source, because a Resolver rule takes precedence over a private
-     * hosted zone that matches the same name. An address query under an emulator suffix that a
-     * public zone answers is then answered as the emulator's own name, whatever the zone holds
-     * there, as AWS answers its own endpoint names whatever public zone an account names like
-     * them. The zone keeps the answer when the packet has a shape it refuses on its own: more than
-     * one question, a class other than IN, or a non-standard opcode or flag.
+     * hosted zone that matches the same name. Under an emulator suffix, what one of Floci's own
+     * sources answers, such as an RDS endpoint served in its VPC, comes before a public zone's
+     * answer, whichever order CDI lists the sources in. An address query under an emulator suffix
+     * that only a public zone answers is then answered as the emulator's own name, whatever the
+     * zone holds there, as AWS answers its own endpoint names whatever public zone an account names
+     * like them. The zone keeps the answer when the packet has a shape it refuses on its own: more
+     * than one question, a class other than IN, or a non-standard opcode or flag.
      */
     QueryPlan planQuery(String name, String clientAddress, String myIp, int type, boolean standardQuery) {
         ClientOrigin clientOrigin = originForClient(clientAddress);
@@ -452,7 +454,7 @@ public class EmbeddedDnsServer {
             return QueryPlan.answering(DnsAnswer.refused());
         }
         DnsClientVpcSource.ClientVpc origin = clientOrigin.vpc();
-        Optional<DnsAnswer> stored = resolveFromRecordSources(name, type, true, myIp, origin);
+        Optional<DnsAnswer> stored = resolveFromRecordSources(name, type, true, myIp, origin, matchesSuffix(name));
         Optional<DnsAnswer> emulatorName = resolveEmulatorName(name, myIp, type);
         if (emulatorName.isPresent() && stored.isEmpty()) {
             return QueryPlan.answering(emulatorName.orElseThrow());
@@ -467,7 +469,7 @@ public class EmbeddedDnsServer {
                 && stored.filter(DnsAnswer::isPublicAuthorityAnswer).isPresent()) {
             return QueryPlan.answering(emulatorName.orElseThrow());
         }
-        return stored.or(() -> resolveFromRecordSources(name, type, false, myIp, origin))
+        return stored.or(() -> resolveFromRecordSources(name, type, false, myIp, origin, false))
                 .map(QueryPlan::answering).orElse(QueryPlan.UPSTREAM);
     }
 
@@ -561,12 +563,17 @@ public class EmbeddedDnsServer {
 
     private Optional<DnsAnswer> resolveFromRecordSources(
             String name, int type, boolean authoritative, String listenerAddress) {
-        return resolveFromRecordSources(name, type, authoritative, listenerAddress, null);
+        return resolveFromRecordSources(name, type, authoritative, listenerAddress, null, false);
     }
 
+    /**
+     * With {@code ownAnswersFirst}, every answer of a public zone comes after every answer of Floci's own sources, an
+     * empty one included, as it does for a name under an emulator suffix.
+     */
     private Optional<DnsAnswer> resolveFromRecordSources(String name, int type, boolean authoritative,
                                                          String listenerAddress,
-                                                         DnsClientVpcSource.ClientVpc origin) {
+                                                         DnsClientVpcSource.ClientVpc origin,
+                                                         boolean ownAnswersFirst) {
         if (recordSources == null) {
             return Optional.empty();
         }
@@ -574,26 +581,37 @@ public class EmbeddedDnsServer {
         // and bean order is unspecified. An empty answer (NXDOMAIN, or NODATA for a name holding only
         // other types) only speaks for that source, so it must not win over another source's records;
         // it is returned only if no source has any, an existing name preferred over NXDOMAIN.
-        Optional<DnsAnswer> empty = Optional.empty();
+        Optional<DnsAnswer> best = Optional.empty();
+        int bestPrecedence = Integer.MAX_VALUE;
         for (DnsRecordSource source : recordSources) {
             try {
                 Optional<DnsAnswer> answer = authoritative ? source.resolveAuthoritative(name, type, listenerAddress, origin)
                         : source.resolve(name, type, origin);
                 if (answer != null && answer.isPresent()) {
-                    if (answer.get().isEmpty()) {
-                        if (empty.isEmpty() || (!empty.get().nameExists() && answer.get().nameExists())) {
-                            empty = answer;
-                        }
-                        continue;
+                    int precedence = precedence(answer.get(), ownAnswersFirst);
+                    if (precedence == 0) {
+                        return answer;
                     }
-                    return answer;
+                    if (precedence < bestPrecedence) {
+                        best = answer;
+                        bestPrecedence = precedence;
+                    }
                 }
             } catch (Exception e) {
                 LOG.debugv("DNS record source {0} failed to resolve {1}: {2}",
                         source.getClass().getSimpleName(), name, e.getMessage());
             }
         }
-        return empty;
+        return best;
+    }
+
+    /**
+     * Lowest first: records, an existing name without them, NXDOMAIN; with {@code ownAnswersFirst}, a public zone's
+     * answers follow all three, in the same order.
+     */
+    private static int precedence(DnsAnswer answer, boolean ownAnswersFirst) {
+        int precedence = !answer.isEmpty() ? 0 : answer.nameExists() ? 1 : 2;
+        return ownAnswersFirst && answer.isPublicAuthorityAnswer() ? precedence + 3 : precedence;
     }
 
     byte[] buildEmptyResponse(byte[] query, short txId, int questionOffset, int questionEnd, int responseCode) {
