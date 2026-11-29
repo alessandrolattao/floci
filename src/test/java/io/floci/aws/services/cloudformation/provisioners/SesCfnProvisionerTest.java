@@ -5,12 +5,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
+import io.floci.aws.services.ses.SesConfigurationSetService;
 import io.floci.aws.services.ses.SesIdentityService;
 import io.floci.aws.services.ses.SesService;
 import io.floci.aws.services.ses.model.ConfigurationSet;
+import io.floci.aws.services.ses.model.DeliveryOptions;
 import io.floci.aws.services.ses.model.Identity;
 import io.floci.aws.services.ses.model.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 
 import java.util.HashMap;
@@ -42,7 +46,8 @@ class SesCfnProvisionerTest {
     private final ObjectMapper mapper = new ObjectMapper();
     private final SesService ses = mock(SesService.class);
     private final SesIdentityService identities = mock(SesIdentityService.class);
-    private final SesCfnProvisioner provisioner = new SesCfnProvisioner(ses, identities);
+    private final SesConfigurationSetService configurationSets = mock(SesConfigurationSetService.class);
+    private final SesCfnProvisioner provisioner = new SesCfnProvisioner(ses, identities, configurationSets);
 
     @Test
     void domainCreationSetsRefAndAllDkimDnsAttributes() throws Exception {
@@ -725,6 +730,238 @@ class SesCfnProvisionerTest {
     }
 
     @Test
+    void createAppliesDeliveryOptionsThroughTheValidatedCreate() throws Exception {
+        StackResource resource = configurationSetResource(null);
+
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "DeliveryOptions":
+                  {"TlsPolicy": "REQUIRE", "SendingPoolName": "pool", "MaxDeliverySeconds": 600}}
+                """), context(null));
+
+        ArgumentCaptor<ConfigurationSet> created = ArgumentCaptor.forClass(ConfigurationSet.class);
+        verify(ses).createConfigurationSet(created.capture(), eq("us-east-1"));
+        DeliveryOptions options = created.getValue().getDeliveryOptions();
+        assertEquals("REQUIRE", options.getTlsPolicy());
+        assertEquals("pool", options.getSendingPoolName());
+        assertEquals(600L, options.getMaxDeliverySeconds());
+        assertNull(options.getSharedPoolDeliveryMode());
+        verify(ses, never()).setConfigurationSetDeliveryOptions(any(), any(), any());
+    }
+
+    @Test
+    void maxDeliverySecondsWrittenAsWholeNumberTextIsReadAsThatNumber() throws Exception {
+        provisioner.provision(configurationSetResource(null), props("""
+                {"Name": "delivery", "DeliveryOptions": {"MaxDeliverySeconds": "600"}}
+                """), context(null));
+
+        verify(ses).createConfigurationSet(
+                argThat(set -> Long.valueOf(600).equals(set.getDeliveryOptions().getMaxDeliverySeconds())),
+                eq("us-east-1"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "\"300\"   | 300", "\"+300\"  | 300", "\" 300\"  | 300", "\"450.5\" | 450", "450.5     | 450"})
+    void maxDeliverySecondsCloudFormationReadsAsANumberIsSetAsItsWholeSeconds(String written, long set)
+            throws Exception {
+        provisioner.provision(configurationSetResource(null), props("""
+                {"Name": "delivery", "DeliveryOptions": {"MaxDeliverySeconds": %s}}
+                """.formatted(written)), context(null));
+
+        verify(ses).createConfigurationSet(
+                argThat(created -> Long.valueOf(set).equals(created.getDeliveryOptions().getMaxDeliverySeconds())),
+                eq("us-east-1"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "{\"TlsPolicy\": \"BOGUS\"}         | #/DeliveryOptions/TlsPolicy: failed validation constraint for keyword [pattern]",
+        "{\"TlsPolicy\": 1}               | #/DeliveryOptions/TlsPolicy: failed validation constraint for keyword [pattern]",
+        "{\"MaxDeliverySeconds\": 299}    | #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [minimum]",
+        "{\"MaxDeliverySeconds\": 299.5}  | #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [minimum]",
+        "{\"MaxDeliverySeconds\": 50401}  | #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [maximum]",
+        "{\"MaxDeliverySeconds\": \"abc\"}  | #/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String"})
+    void deliveryOptionsTheSchemaRefusesFailModelValidationBeforeCreation(String options, String violation)
+            throws Exception {
+        JsonNode properties = props("{\"Name\": \"delivery\", \"DeliveryOptions\": " + options + "}");
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
+
+        assertEquals("InvalidRequest", failure.getErrorCode());
+        assertEquals("Model validation failed (" + violation + ")", failure.getMessage());
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
+    @Test
+    void aTlsPolicyTheUnanchoredPatternTakesIsLeftToSes() throws Exception {
+        provisioner.provision(configurationSetResource(null), props("""
+                {"Name": "delivery", "DeliveryOptions": {"TlsPolicy": "REQUIRED"}}
+                """), context(null));
+
+        verify(ses).createConfigurationSet(
+                argThat(created -> "REQUIRED".equals(created.getDeliveryOptions().getTlsPolicy())), eq("us-east-1"));
+    }
+
+    @Test
+    void sesRefusalOfTheCreateCarriesTheSdkDescriptionOfTheCall() throws Exception {
+        doThrow(new AwsException("BadRequestException", "SendingPool <missing> doesn't exist", 400))
+                .when(ses).createConfigurationSet(any(ConfigurationSet.class), eq("us-east-1"));
+        JsonNode properties = props("{\"Name\":\"delivery\",\"DeliveryOptions\":{\"SendingPoolName\":\"missing\"}}");
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
+
+        assertEquals("BadRequestException", failure.getErrorCode());
+        assertEquals(400, failure.getHttpStatus());
+        assertTrue(failure.getMessage().matches("SendingPool <missing> doesn't exist \\(Service: SesV2, Status Code: 400, "
+                + "Request ID: [0-9a-f-]{36}\\) \\(SDK Attempt Count: 1\\)"), failure.getMessage());
+    }
+
+    @Test
+    void deliveryOptionsLeaveOutAnAwsNoValueMember() throws Exception {
+        StackResource resource = configurationSetResource(null);
+
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "DeliveryOptions":
+                  {"TlsPolicy": "REQUIRE", "SendingPoolName": {"Ref": "AWS::NoValue"}}}
+                """), ProvisionContexts.standalone(null, null));
+
+        ArgumentCaptor<ConfigurationSet> created = ArgumentCaptor.forClass(ConfigurationSet.class);
+        verify(ses).createConfigurationSet(created.capture(), eq("us-east-1"));
+        assertEquals("REQUIRE", created.getValue().getDeliveryOptions().getTlsPolicy());
+        assertNull(created.getValue().getDeliveryOptions().getSendingPoolName());
+    }
+
+    @Test
+    void inPlaceUpdateReplacesTheDeliveryOptionsWithoutCreatingAgain() throws Exception {
+        StackResource resource = configurationSetResource("delivery");
+        storedDeliveryOptions("delivery", "REQUIRE");
+
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "DeliveryOptions": {"TlsPolicy": "OPTIONAL"}}
+                """), deliveryOptionsUpdateContext("REQUIRE"));
+
+        assertEquals("delivery", resource.getPhysicalId());
+        verify(ses).setConfigurationSetDeliveryOptions(eq("delivery"),
+                argThat(options -> "OPTIONAL".equals(options.getTlsPolicy())), eq("us-east-1"));
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+        assertFalse(provisioner.hasReplacementUpdate(resource));
+    }
+
+    @Test
+    void updateThatDropsTheDeliveryOptionsClearsThem() throws Exception {
+        StackResource resource = configurationSetResource("delivery");
+        storedDeliveryOptions("delivery", "REQUIRE");
+
+        provisioner.provision(resource, props("{\"Name\":\"delivery\"}"), deliveryOptionsUpdateContext("REQUIRE"));
+
+        verify(ses).setConfigurationSetDeliveryOptions(eq("delivery"), isNull(), eq("us-east-1"));
+    }
+
+    @Test
+    void updateToAnAwsNoValueDeliveryOptionsClearsThem() throws Exception {
+        StackResource resource = configurationSetResource("delivery");
+        storedDeliveryOptions("delivery", "REQUIRE");
+
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "DeliveryOptions": {"Ref": "AWS::NoValue"}}
+                """), ProvisionContexts.standalone("delivery",
+                props("{\"Name\":\"delivery\",\"DeliveryOptions\":{\"TlsPolicy\":\"REQUIRE\"}}")));
+
+        verify(ses).setConfigurationSetDeliveryOptions(eq("delivery"), isNull(), eq("us-east-1"));
+    }
+
+    @Test
+    void updateOfAStackThatNeverDeclaredDeliveryOptionsLeavesThemAlone() throws Exception {
+        StackResource resource = configurationSetResource("delivery");
+        storedDeliveryOptions("delivery", "REQUIRE");
+
+        provisioner.provision(resource, props("{\"Name\":\"delivery\"}"), deliveryOptionsUpdateContext(null));
+
+        verify(ses, never()).setConfigurationSetDeliveryOptions(any(), any(), any());
+        verify(configurationSets, never()).get(any(), any());
+    }
+
+    @Test
+    void rollbackPutsBackTheDeliveryOptionsAnInPlaceUpdateReplaced() throws Exception {
+        StackResource resource = configurationSetResource("delivery");
+        storedDeliveryOptions("delivery", "REQUIRE");
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "DeliveryOptions": {"TlsPolicy": "OPTIONAL"}}
+                """), deliveryOptionsUpdateContext("REQUIRE"));
+
+        assertTrue(provisioner.rollbackUpdate(resource));
+
+        verify(ses).setConfigurationSetDeliveryOptions(eq("delivery"),
+                argThat(options -> options != null && "REQUIRE".equals(options.getTlsPolicy())), eq("us-east-1"));
+        assertEquals("delivery", resource.getPhysicalId());
+        verify(ses, never()).deleteConfigurationSet(any(), any());
+    }
+
+    @Test
+    void rollbackOfAnUpdateThatAddedDeliveryOptionsClearsThem() throws Exception {
+        StackResource resource = configurationSetResource("delivery");
+        when(configurationSets.get("delivery", "us-east-1")).thenReturn(new ConfigurationSet("delivery"));
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "DeliveryOptions": {"TlsPolicy": "REQUIRE"}}
+                """), deliveryOptionsUpdateContext(null));
+
+        assertTrue(provisioner.rollbackUpdate(resource));
+
+        verify(ses).setConfigurationSetDeliveryOptions(eq("delivery"), isNull(), eq("us-east-1"));
+    }
+
+    @Test
+    void committedUpdateDropsTheDeliveryOptionsSnapshot() throws Exception {
+        StackResource resource = configurationSetResource("delivery");
+        storedDeliveryOptions("delivery", "REQUIRE");
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "DeliveryOptions": {"TlsPolicy": "OPTIONAL"}}
+                """), deliveryOptionsUpdateContext("REQUIRE"));
+
+        UpdateCleanupResult cleanup = provisioner.completeUpdate(resource);
+        assertTrue(cleanup.applicable());
+        assertTrue(cleanup.complete());
+        provisioner.clearUpdate(resource);
+
+        assertTrue(resource.getAttributes().keySet().stream().noneMatch(key -> key.endsWith("Snapshot")));
+        assertTrue(provisioner.rollbackUpdate(resource));
+        verify(ses, times(1)).setConfigurationSetDeliveryOptions(any(), any(), any());
+    }
+
+    @Test
+    void failedDeliveryOptionsUpdateLeavesNoSnapshot() throws Exception {
+        StackResource resource = configurationSetResource("delivery");
+        storedDeliveryOptions("delivery", "REQUIRE");
+        doThrow(new AwsException("BadRequestException", "invalid", 400))
+                .when(ses).setConfigurationSetDeliveryOptions(eq("delivery"), any(), eq("us-east-1"));
+        JsonNode bogus = props("{\"Name\":\"delivery\",\"DeliveryOptions\":{\"TlsPolicy\":\"REQUIRED\"}}");
+        ProvisionContext update = deliveryOptionsUpdateContext("REQUIRE");
+
+        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(resource, bogus, update));
+
+        assertTrue(failure.getMessage().startsWith("invalid (Service: SesV2, Status Code: 400, Request ID: "),
+                failure.getMessage());
+        assertFalse(provisioner.retainsFailedUpdateState(resource));
+        assertFalse(provisioner.completeUpdate(resource).applicable());
+    }
+
+    @Test
+    void unsupportedDeliveryOptionsMemberFailsBeforeCreation() throws Exception {
+        JsonNode properties = props("""
+                {"Name": "delivery", "DeliveryOptions": {"SharedPoolDeliveryMode": "SHARED_POOL"}}
+                """);
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
+
+        assertEquals("ValidationError", failure.getErrorCode());
+        assertEquals("DeliveryOptions has unsupported property SharedPoolDeliveryMode.", failure.getMessage());
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
+    @Test
     void blankExplicitNameFailsBeforeCreation() throws Exception {
         AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(
                 configurationSetResource(null), props("{\"Name\":\"\"}"), context(null)));
@@ -743,6 +980,189 @@ class SesCfnProvisionerTest {
         assertDoesNotThrow(() -> provisioner.delete("AWS::SES::ConfigurationSet", "gone", "us-east-1"));
         assertThrows(AwsException.class,
                 () -> provisioner.delete("AWS::SES::ConfigurationSet", "failed", "us-east-1"));
+    }
+
+    @Test
+    void createPassesTheTemplateTagsThroughTheValidatedCreate() throws Exception {
+        StackResource resource = configurationSetResource(null);
+
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "Tags": [{"Key": "team", "Value": "mail"}, {"Key": "env", "Value": "dev"}]}
+                """), context(null));
+
+        ArgumentCaptor<ConfigurationSet> created = ArgumentCaptor.forClass(ConfigurationSet.class);
+        verify(ses).createConfigurationSet(created.capture(), eq("us-east-1"));
+        assertEquals(List.of(new Tag("team", "mail"), new Tag("env", "dev")), created.getValue().getTags());
+        assertEquals("[\"team\",\"env\"]",
+                resource.getAttributes().get(SesCfnProvisioner.CONFIGURATION_SET_TAG_KEYS_ATTR));
+        verify(ses, never()).tagResource(any(), any(), any());
+    }
+
+    @Test
+    void aTagKeyGivenTwiceTakesItsLastValue() throws Exception {
+        provisioner.provision(configurationSetResource(null), props("""
+                {"Name": "delivery", "Tags": [{"Key": "team", "Value": "a"}, {"Key": "team", "Value": "b"}]}
+                """), context(null));
+
+        verify(ses).createConfigurationSet(argThat(set -> List.of(new Tag("team", "b")).equals(set.getTags())),
+                eq("us-east-1"));
+    }
+
+    @Test
+    void tagsLeftOutByNoValueAreNotSet() throws Exception {
+        provisioner.provision(configurationSetResource(null), props("""
+                {"Name": "delivery", "Tags": [{"Key": "team", "Value": "mail"}, {"Ref": "AWS::NoValue"}]}
+                """), ProvisionContexts.standalone(null, null));
+
+        verify(ses).createConfigurationSet(argThat(set -> List.of(new Tag("team", "mail")).equals(set.getTags())),
+                eq("us-east-1"));
+    }
+
+    @Test
+    void aReservedTagKeyIsRefusedAsCloudFormationRefusesItBeforeCreation() throws Exception {
+        JsonNode properties = props("""
+                {"Name": "delivery", "Tags": [{"Key": "aws:reserved", "Value": "x"}]}
+                """);
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
+
+        assertEquals("aws: prefixed tag key names are not allowed for external use.", failure.getMessage());
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "129 | 1  | #/Tags/0/Key: expected maxLength: 128, actual: 129",
+        "4   | 51 | #/Tags: expected maximum item count: 50, found: 51"})
+    void tagsTheSchemaRefusesFailModelValidationBeforeCreation(int keyLength, int count, String violation)
+            throws Exception {
+        StringBuilder tags = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            String key = (i + "k".repeat(keyLength)).substring(0, keyLength);
+            tags.append(i == 0 ? "" : ",").append("{\"Key\": \"").append(key).append("\", \"Value\": \"v\"}");
+        }
+        JsonNode properties = props("{\"Name\": \"delivery\", \"Tags\": [" + tags + "]}");
+
+        AwsException failure = assertThrows(AwsException.class,
+                () -> provisioner.provision(configurationSetResource(null), properties, context(null)));
+
+        assertEquals("InvalidRequest", failure.getErrorCode());
+        assertEquals("Model validation failed (" + violation + ")", failure.getMessage());
+        verify(ses, never()).createConfigurationSet(any(ConfigurationSet.class), any());
+    }
+
+    @Test
+    void inPlaceUpdateTagsAndUntagsTheDifferenceWithoutCreatingAgain() throws Exception {
+        StackResource resource = taggedConfigurationSet();
+
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "Tags": [{"Key": "env", "Value": "prod"}, {"Key": "owner", "Value": "ale"}]}
+                """), taggedUpdateContext());
+
+        verify(ses).untagResource(CONFIGURATION_SET_ARN, "us-east-1", List.of("team"));
+        verify(ses).tagResource(CONFIGURATION_SET_ARN, "us-east-1",
+                List.of(new Tag("env", "prod"), new Tag("owner", "ale")));
+        verify(ses, times(1)).createConfigurationSet(any(ConfigurationSet.class), any());
+        verify(ses, never()).setConfigurationSetDeliveryOptions(any(), any(), any());
+        assertEquals("[\"env\",\"owner\"]",
+                resource.getAttributes().get(SesCfnProvisioner.CONFIGURATION_SET_TAG_KEYS_ATTR));
+    }
+
+    @Test
+    void updateWithoutTagsUntagsOnlyTheKeysTheStackWrote() throws Exception {
+        StackResource resource = taggedConfigurationSet();
+        ConfigurationSet stored = new ConfigurationSet("delivery");
+        stored.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev"), new Tag("outside", "x")));
+        when(configurationSets.get("delivery", "us-east-1")).thenReturn(stored);
+
+        provisioner.provision(resource, props("{\"Name\": \"delivery\"}"), taggedUpdateContext());
+
+        verify(ses).untagResource(CONFIGURATION_SET_ARN, "us-east-1", List.of("team", "env"));
+        verify(ses, never()).tagResource(any(), any(), any());
+        assertEquals("[]", resource.getAttributes().get(SesCfnProvisioner.CONFIGURATION_SET_TAG_KEYS_ATTR));
+    }
+
+    @Test
+    void rollbackPutsBackTheTagsAnInPlaceUpdateChanged() throws Exception {
+        StackResource resource = taggedConfigurationSet();
+        provisioner.provision(resource, props("""
+                {"Name": "delivery", "Tags": [{"Key": "env", "Value": "prod"}, {"Key": "owner", "Value": "ale"}]}
+                """), taggedUpdateContext());
+
+        assertTrue(provisioner.rollbackUpdate(resource));
+
+        verify(ses).untagResource(CONFIGURATION_SET_ARN, "us-east-1", List.of("owner"));
+        verify(ses).tagResource(CONFIGURATION_SET_ARN, "us-east-1",
+                List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        assertEquals("[\"team\",\"env\"]",
+                resource.getAttributes().get(SesCfnProvisioner.CONFIGURATION_SET_TAG_KEYS_ATTR));
+        assertFalse(provisioner.completeUpdate(resource).applicable());
+    }
+
+    @Test
+    void failedTagUpdatePutsBackTheDeliveryOptionsAndTheTagsBeforeItPropagates() throws Exception {
+        StackResource resource = taggedConfigurationSet();
+        ConfigurationSet stored = new ConfigurationSet("delivery");
+        DeliveryOptions require = new DeliveryOptions();
+        require.setTlsPolicy("REQUIRE");
+        stored.setDeliveryOptions(require);
+        stored.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        when(configurationSets.get("delivery", "us-east-1")).thenReturn(stored);
+        doThrow(new AwsException("BadRequestException", "Tags can only contain letters", 400)).doNothing()
+                .when(ses).tagResource(eq(CONFIGURATION_SET_ARN), eq("us-east-1"), any());
+        JsonNode properties = props("""
+                {"Name": "delivery", "DeliveryOptions": {"TlsPolicy": "OPTIONAL"},
+                 "Tags": [{"Key": "team", "Value": "mail#"}]}
+                """);
+        ProvisionContext update = taggedUpdateContext();
+
+        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(resource, properties, update));
+
+        assertTrue(failure.getMessage().startsWith("Tags can only contain letters (Service: SesV2, Status Code: 400, "),
+                failure.getMessage());
+        verify(ses).setConfigurationSetDeliveryOptions(eq("delivery"),
+                argThat(options -> options != null && "OPTIONAL".equals(options.getTlsPolicy())), eq("us-east-1"));
+        verify(ses).setConfigurationSetDeliveryOptions(eq("delivery"),
+                argThat(options -> options != null && "REQUIRE".equals(options.getTlsPolicy())), eq("us-east-1"));
+        verify(ses).tagResource(CONFIGURATION_SET_ARN, "us-east-1",
+                List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        assertFalse(provisioner.retainsFailedUpdateState(resource));
+        assertFalse(provisioner.completeUpdate(resource).applicable());
+    }
+
+    private static final String CONFIGURATION_SET_ARN = "arn:aws:ses:us-east-1:000000000000:configuration-set/delivery";
+
+    /** A set a stack created with team=mail and env=dev, stored with those tags. */
+    private StackResource taggedConfigurationSet() throws Exception {
+        StackResource resource = configurationSetResource(null);
+        provisioner.provision(resource, props(TAGGED_PROPERTIES), context(null));
+        ConfigurationSet stored = new ConfigurationSet("delivery");
+        stored.setTags(List.of(new Tag("team", "mail"), new Tag("env", "dev")));
+        when(configurationSets.get("delivery", "us-east-1")).thenReturn(stored);
+        return resource;
+    }
+
+    private ProvisionContext taggedUpdateContext() throws Exception {
+        return configurationSetUpdateContext("delivery", props(TAGGED_PROPERTIES));
+    }
+
+    private static final String TAGGED_PROPERTIES = """
+            {"Name": "delivery", "Tags": [{"Key": "team", "Value": "mail"}, {"Key": "env", "Value": "dev"}]}
+            """;
+
+    private void storedDeliveryOptions(String name, String tlsPolicy) {
+        ConfigurationSet stored = new ConfigurationSet(name);
+        DeliveryOptions options = new DeliveryOptions();
+        options.setTlsPolicy(tlsPolicy);
+        stored.setDeliveryOptions(options);
+        when(configurationSets.get(name, "us-east-1")).thenReturn(stored);
+    }
+
+    private ProvisionContext deliveryOptionsUpdateContext(String priorTlsPolicy) throws Exception {
+        String prior = priorTlsPolicy == null ? "{\"Name\":\"delivery\"}"
+                : "{\"Name\":\"delivery\",\"DeliveryOptions\":{\"TlsPolicy\":\"" + priorTlsPolicy + "\"}}";
+        return configurationSetUpdateContext("delivery", props(prior));
     }
 
     private Identity domain(String name) {
@@ -778,6 +1198,7 @@ class SesCfnProvisionerTest {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolveNode(any())).thenAnswer(call -> call.getArgument(0));
         when(engine.resolveNodeOmittingNoValue(any())).thenAnswer(call -> call.getArgument(0));
+        when(engine.omitNoValue(any())).thenAnswer(call -> call.getArgument(0));
         return new ProvisionContext(engine, "us-east-1", "000000000000", "ses-stack", priorPhysicalId);
     }
 

@@ -4,7 +4,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
-import com.fasterxml.jackson.databind.node.BigIntegerNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.floci.aws.core.common.AwsArnUtils;
@@ -16,13 +15,11 @@ import io.floci.aws.services.eventbridgev2.model.SubscriberV2;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
-import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 /**
  * Provisions EventBridge V2's {@code AWS::EventsV2::EventBus} and {@code AWS::EventsV2::Subscriber}. A template's
@@ -59,7 +56,6 @@ public class EventsV2CfnProvisioner implements CfnResourceProvisioner {
     private static final ObjectMapper SNAPSHOT_MAPPER = JsonMapper.builder()
             .addModule(new JavaTimeModule())
             .build();
-    private static final Pattern WHOLE_NUMBER = Pattern.compile("-?\\d+");
     /** The integer members a template may give as a string, as a parameter reference resolves to one. */
     private static final Map<String, List<String>> INTEGER_MEMBERS = Map.of(
             "StorageConfiguration", List.of("RetentionPeriodInDays"),
@@ -247,8 +243,8 @@ public class EventsV2CfnProvisioner implements CfnResourceProvisioner {
             if (request.get(structure) instanceof ObjectNode node) {
                 for (String member : members) {
                     JsonNode value = node.get(member);
-                    if (value != null && value.isTextual() && WHOLE_NUMBER.matcher(value.textValue()).matches()) {
-                        node.set(member, BigIntegerNode.valueOf(new BigInteger(value.textValue())));
+                    if (value != null) {
+                        node.set(member, CfnPropertyTypes.wholeNumberFromText(value));
                     }
                 }
             }

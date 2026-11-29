@@ -7,6 +7,7 @@ import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.common.StripedLocks;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudmap.CloudMapService;
 import io.floci.aws.services.cloudmap.model.Instance;
 import io.floci.aws.services.cloudmap.model.Namespace;
@@ -364,8 +365,7 @@ public class EcsServiceDiscoveryRegistrar {
     }
 
     private static String cloudMapServiceExists() {
-        return "Service already exists. (Service: ServiceDiscovery, Status Code: 400, Request ID: "
-                + UUID.randomUUID() + ") (SDK Attempt Count: 1)";
+        return CloudFormationTemplateEngine.sdkV2ErrorMessage("Service already exists.", "ServiceDiscovery", 400);
     }
 
     /**

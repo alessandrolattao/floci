@@ -3,6 +3,7 @@ package io.floci.aws.services.cloudformation.provisioners;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.BooleanNode;
+import com.fasterxml.jackson.databind.node.DecimalNode;
 import com.fasterxml.jackson.databind.node.IntNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.JsonNodeType;
@@ -14,6 +15,7 @@ import io.floci.aws.core.common.RequestShapeModel.Shape;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,7 +37,8 @@ import java.util.regex.Pattern;
  * Boolean, String, JSONObject, JSONArray. Where a boolean is expected, only an object or a list is
  * refused there. A list of strings also takes every intrinsic that yields a list, as
  * {@link #readStringList} says. A number, and a value the schema leaves free (a free-form object,
- * several types at once), are taken as they are.
+ * several types at once), are taken as they are; text where a number is expected is converted when it
+ * spells one, and is otherwise left to the handler's model validation.
  *
  * <p>The resource handler's model validation runs after it, on the values CloudFormation converted,
  * and names the whole path: a boolean that is not true or false in any case, and an integer beyond
@@ -103,6 +106,18 @@ final class CfnPropertyTypes {
     }
 
     /**
+     * A number property's resolved {@code value} with text that spells a whole number turned into
+     * that number: the engine resolves a {@code Ref} to a {@code Number} parameter to text. Any other
+     * value is returned as it is, for the reader that takes it to accept or refuse.
+     */
+    static JsonNode wholeNumberFromText(JsonNode value) {
+        if (value == null || !value.isTextual() || !WHOLE_NUMBER.matcher(value.textValue()).matches()) {
+            return value;
+        }
+        return JsonNodeFactory.instance.numberNode(new BigInteger(value.textValue()));
+    }
+
+    /**
      * The list-of-strings property written as {@code raw} in the template, or null when it is
      * {@code Ref: AWS::NoValue}, directly or through {@code Fn::If}. A literal of another type is
      * refused (see {@link #requireType}), and so is an intrinsic that yields a string (see
@@ -165,7 +180,13 @@ final class CfnPropertyTypes {
 
         abstract JsonNode readBoolean(String path, String property, JsonNode value);
 
+        abstract JsonNode readNumber(String path, String property, JsonNode value, Shape shape);
+
         void checkString(String path, Shape shape, String value) {
+        }
+
+        /** Checks the list {@code value} at {@code path} against {@code shape}'s constraints; none by default. */
+        void checkList(String path, Shape shape, JsonNode value) {
         }
 
         /** Checks the members {@code shape} requires of the object {@code value} at {@code path}; none by default. */
@@ -197,10 +218,11 @@ final class CfnPropertyTypes {
             return switch (shape.type()) {
                 case "structure" -> readObject(path, property, value, shape);
                 case "map" -> readMap(path, property, value, shape.element());
-                case "list" -> readList(path, property, value, shape.element());
+                case "list" -> readList(path, property, value, shape);
                 case "string" -> readString(path, property, value, shape);
                 case "integer" -> readInteger(path, property, value);
                 case "boolean" -> readBoolean(path, property, value);
+                case "double" -> readNumber(path, property, value == raw ? engine.resolveNode(raw) : value, shape);
                 default -> value == raw ? engine.resolveNode(raw) : value;
             };
         }
@@ -244,13 +266,14 @@ final class CfnPropertyTypes {
             return out;
         }
 
-        private JsonNode readList(String path, String property, JsonNode value, String itemShape) {
+        private JsonNode readList(String path, String property, JsonNode value, Shape shape) {
             if (!expect(path, property, value, JsonNodeType.ARRAY)) {
                 return null;
             }
+            checkList(path, shape, value);
             ArrayNode out = JsonNodeFactory.instance.arrayNode();
             for (int i = 0; i < value.size(); i++) {
-                JsonNode read = read(child(path, String.valueOf(i)), String.valueOf(i), value.get(i), itemShape);
+                JsonNode read = read(child(path, String.valueOf(i)), String.valueOf(i), value.get(i), shape.element());
                 if (read != null) {
                     out.add(read);
                 }
@@ -311,10 +334,20 @@ final class CfnPropertyTypes {
      * given as text becomes one, and a number or a boolean where text is expected becomes text.
      * Template validation failures are thrown at once; the first model validation failure waits for
      * {@link #finish}, so every value read has passed template validation first, as on AWS.
+     *
+     * <p>{@link #checkingSchemaKeywords} also has the handler's model validation check the schema's
+     * {@code minLength}, {@code maxLength} and {@code pattern} of a string, {@code minimum} and
+     * {@code maximum} of a number, and {@code maxItems} of a list, as an
+     * {@code AWS::SES::ConfigurationSet}'s handler does (measured in eu-west-1, 2026-11-29): "Model
+     * validation failed (#/DeliveryOptions/TlsPolicy: failed validation constraint for keyword
+     * [pattern])", "(#/Tags/0/Key: expected maxLength: 128, actual: 129)", "(#/Tags: expected maximum
+     * item count: 50, found: 51)". A provisioner opts in once its resource type's handler is measured
+     * to check them.
      */
     static final class Reader extends ShapeWalk {
 
         private AwsException modelFailure;
+        private boolean schemaKeywords;
 
         Reader(CloudFormationTemplateEngine engine) {
             this(engine, Holder.MODEL);
@@ -341,6 +374,12 @@ final class CfnPropertyTypes {
                 return null;
             }
             return read(property, props.get(property), propertyShape(resourceType, property));
+        }
+
+        /** This reader, checking the schema keywords of every value it reads from now on. */
+        Reader checkingSchemaKeywords() {
+            schemaKeywords = true;
+            return this;
         }
 
         /** Throws the first model validation failure found by {@link #read}, if any. */
@@ -383,10 +422,60 @@ final class CfnPropertyTypes {
             return value;
         }
 
+        /**
+         * A number, or text that spells one once trimmed, which becomes that number ("300", "+300",
+         * " 300" and "450.5" pass, measured in eu-west-1, 2026-11-29); other text fails model
+         * validation as a String. An object, a list or a boolean is taken as it is.
+         */
+        @Override
+        JsonNode readNumber(String path, String property, JsonNode value, Shape shape) {
+            JsonNode number = value;
+            if (value.isTextual()) {
+                try {
+                    number = DecimalNode.valueOf(new BigDecimal(value.textValue().trim()));
+                } catch (NumberFormatException notANumber) {
+                    recordModelFailure(path, "Number", "");
+                    return value;
+                }
+            }
+            if (schemaKeywords && number.isNumber()) {
+                BigDecimal decimal = number.decimalValue();
+                if (shape.minimum() != null && decimal.compareTo(shape.minimum()) < 0) {
+                    recordModelFailure(path, keywordViolation("minimum"));
+                } else if (shape.maximum() != null && decimal.compareTo(shape.maximum()) > 0) {
+                    recordModelFailure(path, keywordViolation("maximum"));
+                }
+            }
+            return number;
+        }
+
+        @Override
+        void checkString(String path, Shape shape, String value) {
+            if (!schemaKeywords) {
+                return;
+            }
+            String length = lengthViolation(shape, value);
+            if (length != null) {
+                recordModelFailure(path, length);
+            } else if (shape.pattern() != null && !matchesPattern(shape.pattern(), value)) {
+                recordModelFailure(path, keywordViolation("pattern"));
+            }
+        }
+
+        @Override
+        void checkList(String path, Shape shape, JsonNode value) {
+            if (schemaKeywords && shape.maxItems() != null && value.size() > shape.maxItems()) {
+                recordModelFailure(path, "expected maximum item count: " + shape.maxItems() + ", found: " + value.size());
+            }
+        }
+
         private void recordModelFailure(String path, String expected, String hint) {
+            recordModelFailure(path, "expected type: " + expected + ", found: String" + hint);
+        }
+
+        private void recordModelFailure(String path, String violation) {
             if (modelFailure == null) {
-                modelFailure = modelValidation("#/" + path + ": expected type: " + expected + ", found: String"
-                        + hint + ")");
+                modelFailure = modelValidation("#/" + path + ": " + violation + ")");
             }
         }
     }
@@ -480,24 +569,23 @@ final class CfnPropertyTypes {
             return flag == null ? value : BooleanNode.valueOf(flag);
         }
 
+        /** A number is handed over as it was written. */
+        @Override
+        JsonNode readNumber(String path, String property, JsonNode value, Shape shape) {
+            return value;
+        }
+
         @Override
         void checkString(String path, Shape shape, String value) {
             if (!hasStringConstraints(shape)) {
                 return;
             }
-            int length = value.codePointCount(0, value.length());
-            if (shape.minLength() != null && length < shape.minLength()) {
-                record(new Violation(path, "expected minLength: " + shape.minLength() + ", actual: " + length,
-                        true), true);
+            String length = lengthViolation(shape, value);
+            if (length != null) {
+                record(new Violation(path, length, true), true);
             }
-            if (shape.maxLength() != null && length > shape.maxLength()) {
-                record(new Violation(path, "expected maxLength: " + shape.maxLength() + ", actual: " + length,
-                        true), true);
-            }
-            // A schema pattern is not anchored: the validator CloudFormation runs looks for it in the value, as the
-            // Studio schema's Name pattern [a-zA-Z0-9_-]+ takes "notebooks for etl".
-            if (shape.pattern() != null && !Pattern.compile(shape.pattern()).matcher(value).find()) {
-                record(new Violation(path, "failed validation constraint for keyword [pattern]", true), true);
+            if (shape.pattern() != null && !matchesPattern(shape.pattern(), value)) {
+                record(new Violation(path, keywordViolation("pattern"), true), true);
             }
         }
 
@@ -604,6 +692,37 @@ final class CfnPropertyTypes {
                 return pointer(path) + ": " + message;
             }
         }
+    }
+
+    /**
+     * Whether {@code value} matches a schema {@code pattern}, which is not anchored: the validator
+     * CloudFormation runs looks for it in the value, as the Studio schema's Name pattern
+     * [a-zA-Z0-9_-]+ takes "notebooks for etl", and an SES TlsPolicy pattern REQUIRE|OPTIONAL takes
+     * "REQUIRED".
+     */
+    private static boolean matchesPattern(String pattern, String value) {
+        return Pattern.compile(pattern).matcher(value).find();
+    }
+
+    /**
+     * Model validation's violation of a string's {@code minLength} or {@code maxLength}, counted in
+     * code points, or null when its length is within both. A value is never below one and above the
+     * other.
+     */
+    private static String lengthViolation(Shape shape, String value) {
+        int length = value.codePointCount(0, value.length());
+        if (shape.minLength() != null && length < shape.minLength()) {
+            return "expected minLength: " + shape.minLength() + ", actual: " + length;
+        }
+        if (shape.maxLength() != null && length > shape.maxLength()) {
+            return "expected maxLength: " + shape.maxLength() + ", actual: " + length;
+        }
+        return null;
+    }
+
+    /** Model validation's violation of the schema keyword {@code keyword}. */
+    private static String keywordViolation(String keyword) {
+        return "failed validation constraint for keyword [" + keyword + "]";
     }
 
     /** The resource handler's model validation failure; {@code violations} ends with its closing parenthesis. */
