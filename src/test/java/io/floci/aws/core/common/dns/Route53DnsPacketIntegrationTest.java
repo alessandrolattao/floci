@@ -386,10 +386,10 @@ class Route53DnsPacketIntegrationTest {
         for (int type : List.of(15, 5)) {
             assertTrue(source.resolveAuthoritative(name, type).isEmpty());
         }
-        String awsName = uniqueName() + ".amazonaws.com";
-        createZone(awsName);
-        byte[] address = query(DnsTestQuery.query(awsName, 1, 0x1234));
-        assertNegative(address, awsName, 0, 900);
+        String emptyZone = uniqueName() + ".example";
+        createZone(emptyZone);
+        byte[] address = query(DnsTestQuery.query(emptyZone, 1, 0x1234));
+        assertNegative(address, emptyZone, 0, 900);
         for (String label : List.of("weighted", "alias", "leaf.delegated")) {
             assertHeader(query(DnsTestQuery.query(label + "." + name, 16, 0x1234)), 5, false, 0, 0);
         }
