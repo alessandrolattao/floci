@@ -354,6 +354,7 @@ import fetch_ec2_id_examples
 import fetch_iam_identifiers
 import fetch_kms_api_permissions
 import fetch_required_resource_types
+import fetch_sqs_redrive_permissions
 import fetch_ssm_session_permissions
 from regen_iam_authorized_actions import (ROUTES as ROUTES_FILE, authorized_actions, fetch_references,
                                           load_s3_required, s3_query_parameters, s3_version_choices,
@@ -582,9 +583,13 @@ PATH_SOURCES: dict[str, Path] = {
 # CopyPackageVersions permission on the destination repository"), and the ARN of a package with no namespace ("The ARN
 # for an npm package without a scope has the empty string for the namespace field": `package/my_domain/my_repo/npm//
 # react`); tools/aws/fetch_codeartifact_permissions.py vendors those pages and `caller_permission_resources` and
-# `with_empty_variables` read them. Each file is
-# written by its own script from the pages, unchanged, and the generator only reads it: nothing about an operation is
-# stated here.
+# `with_empty_variables` read them. Amazon SQS's developer guide groups, in its steps to configure a dead-letter queue
+# redrive's minimum permissions, the actions of each queue ("Permissions for the DLQ (source queue):
+# sqs:StartMessageMoveTask, ..., sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes", "Permissions for
+# destination queue: sqs:SendMessage"), which place the actions the Service Reference lists an operation as authorized
+# by; tools/aws/fetch_sqs_redrive_permissions.py vendors the page and `group_permission_resources` reads it. Each file
+# is written by its own script from the pages, unchanged, and the generator only reads it:
+# nothing about an operation is stated here.
 # ---------------------------------------------------------------------------------------------------------------------
 PERMISSION_SOURCES: dict[str, Path] = {
     "codeartifact": REPO_ROOT / "tools/aws/sources/codeartifact-permissions.json",
@@ -592,6 +597,7 @@ PERMISSION_SOURCES: dict[str, Path] = {
     "dynamodb": REPO_ROOT / "tools/aws/sources/dynamodb-permissions.json",
     "iam": REPO_ROOT / "tools/aws/sources/iam-identifiers.json",
     "ssm": REPO_ROOT / "tools/aws/sources/ssm-session-permissions.json",
+    "sqs": REPO_ROOT / "tools/aws/sources/sqs-redrive-permissions.json",
 }
 # The script that writes each namespace's permission source, whose pages `verify_sources` reads it against.
 PERMISSION_FETCHERS = {
@@ -600,6 +606,7 @@ PERMISSION_FETCHERS = {
     "dynamodb": fetch_dynamodb_permissions,
     "iam": fetch_iam_identifiers,
     "ssm": fetch_ssm_session_permissions,
+    "sqs": fetch_sqs_redrive_permissions,
 }
 
 # Fetched API response examples supplement the identifier prefixes in botocore.
@@ -3188,6 +3195,11 @@ def entry_for(operation: str, upstream: dict, formats: dict[str, str], models: d
         if source is not None and "callerPermissions" in source:
             resources, actions = caller_permission_resources(operation, resources, source["callerPermissions"], known,
                                                              formats, models)
+        if source is not None and "groups" in source:
+            # --check, which reads no Service Reference, takes the actions the file records for the operation.
+            authorized = set(upstream.get("authorized") or known)
+            resources, actions = group_permission_resources(operation, upstream["action"], resources, source, known,
+                                                            authorized)
         if source is not None and "arnExamples" in source:
             resources = with_empty_variables(resources, source["arnExamples"], formats)
         if source is not None and "partiql" in source:
@@ -3833,6 +3845,71 @@ def caller_permission_resources(operation: str, resources: list[dict], rows: lis
                              f"member {member} of its request and no resource the rules read of {kind} fills")
         found.append({**base, "fill": {**base["fill"], own[0]: member}, "action": action})
     return found, {permission["action"]: known[permission["action"]] for permission in row["permissions"]}
+
+
+def group_permission_resources(operation: str, checked_as: str, resources: list[dict], source: dict,
+                               known: dict[str, list[str]], authorized: set[str]) -> tuple[list[dict], dict | None]:
+    """The resources of an operation the Service Reference lists as authorized by actions beside the one it is
+    checked as (`authorized`), each on the resource its namespace's vendored permissions group it under (`groups`:
+    "Permissions for the DLQ (source queue): sqs:StartMessageMoveTask, ..., sqs:ReceiveMessage, sqs:DeleteMessage,
+    sqs:GetQueueAttributes", "Permissions for destination queue: sqs:SendMessage"), and those actions, each with the
+    types the Service Reference gives it (`known`); the resources as they are and none for an operation authorized by
+    its own action alone or by one no group lists. A group names its resource by a type of its actions and the words
+    before it, which name the member of the request the rules read that resource from, as the generator's names go
+    (`stem`): the source queue is StartMessageMoveTask's and ListMessageMoveTasks' SourceArn, the destination queue
+    StartMessageMoveTask's DestinationArn, as CodeArtifact's caller permissions name the destination repository by
+    `destinationRepository`. The operation's own action comes first, the others in the groups' order. They replace
+    what the rules read, as an operation checked as several actions is checked on those alone. An operation whose
+    request has no member a group's words name keeps the rules' reading (CancelMessageMoveTask, which names its task
+    by handle)."""
+    if checked_as not in authorized or authorized == {checked_as}:
+        return resources, None
+    listed: dict[str, str] = {}
+    for group in source["groups"]:
+        for action in group["actions"]:
+            if listed.setdefault(action, group["resource"]) != group["resource"]:
+                raise ValueError(f"{operation}: the vendored permissions group {action} under the {listed[action]} "
+                                 f"and the {group['resource']}")
+    if not authorized <= set(listed):
+        return resources, None
+    order = [checked_as] + [action for action in listed if action in authorized and action != checked_as]
+
+    def member_of(resource: dict) -> str | None:
+        fill = resource.get("fill") or {}
+        return resource.get("arn") or (next(iter(fill.values())) if len(fill) == 1 else None)
+
+    based = []
+    for action in order:
+        if action not in known:
+            raise ValueError(f"{operation}: the vendored permissions check {action}, which the Service Reference does "
+                             f"not have")
+        words = listed[action].split()
+        kind = next((kind for kind in known[action] if stem(kind) == stem(words[-1])), None)
+        if kind is None:
+            raise ValueError(f"{operation}: the vendored permissions group {action} under the {listed[action]}, no "
+                             f"type the Service Reference gives that action")
+        named = stem("".join(words[:-1]))
+        base = [resource for resource in resources if kind in _kinds(resource)
+                and (member := member_of(resource)) is not None and stem(member) == named]
+        if not base:
+            return resources, None
+        based.append((action, base))
+    rows = [{**resource, "action": action} for action, base in based for resource in base]
+    return rows, {action: known[action] for action in order}
+
+
+def verify_group_actions(vendored: dict, documents: list[dict]) -> list[str]:
+    """An operation checked as the actions a namespace's vendored groups place whose actions the Service Reference no
+    longer lists as the ones it is authorized by."""
+    authorized = authorized_by(documents)
+    untrue = []
+    for operation, entry in sorted(vendored["operations"].items()):
+        source = load_permission_source(namespace_of(operation)) if "actions" in entry else None
+        if source is None or "groups" not in source or set(entry["actions"]) == authorized.get(operation, set()):
+            continue
+        untrue.append(f"AWS lists {sorted(authorized.get(operation, set()))} as the actions {operation} is authorized "
+                      f"by, not {sorted(entry['actions'])} as the vendored groups place")
+    return untrue
 
 
 def with_empty_variables(resources: list[dict], examples: list[dict], formats: dict[str, str]) -> list[dict]:
@@ -5123,7 +5200,8 @@ def build(documents: list[dict], provenance: str, data: Path, botocore: str) -> 
     formats = arn_formats(documents, read_namespaces)
     minted = minted_types(formats, namespaces, data)
     suffixes = minted_suffixes(formats, namespaces, data)
-    check_forwarded(authorized_by(documents))
+    authorized = authorized_by(documents)
+    check_forwarded(authorized)
     forwarded = forwarded_actions(documents)
     sources = load_statement_sources()
     statement_types = statement_actions(documents, sources)
@@ -5140,7 +5218,8 @@ def build(documents: list[dict], provenance: str, data: Path, botocore: str) -> 
     for operation, value in sorted(covered.items()):
         models = load_models(data, set(namespaces[namespace_of(operation)]))
         if namespace_of(operation) in permission_actions:
-            value = {**value, "actions": permission_actions[namespace_of(operation)]}
+            value = {**value, "actions": permission_actions[namespace_of(operation)],
+                     "authorized": sorted(authorized.get(operation, set()))}
         operations[operation] = with_read_apis(entry_for(
             operation, value, {**formats.get(namespace_of(operation), {}), **path_formats.get(namespace_of(operation), {})},
             models, prefixes.get(namespace_of(operation)), forwarded, routed.get(operation)), operation, models)
@@ -5988,6 +6067,7 @@ def main(argv: list[str] | None = None) -> int:
             untrue.append("resourceKeys differ from AWS Service Reference and botocore")
         untrue += verify_forwarded(document, documents)
         untrue += verify_permission_actions(document, documents)
+        untrue += verify_group_actions(document, documents)
         try:
             untrue += verify_statements(document, documents)
             untrue += verify_path_sources()

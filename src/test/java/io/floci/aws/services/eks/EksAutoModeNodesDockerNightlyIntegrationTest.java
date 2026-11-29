@@ -2,6 +2,7 @@ package io.floci.aws.services.eks;
 
 import com.github.dockerjava.api.DockerClient;
 import io.floci.aws.core.common.RequestScopes;
+import io.floci.aws.core.common.docker.ContainerExec;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.model.Instance;
 import io.floci.aws.services.ec2.model.Tag;
@@ -141,6 +142,63 @@ class EksAutoModeNodesDockerNightlyIntegrationTest {
         return node;
     }
 
+    /**
+     * The NodePool kind refuses a pool that would outlive Auto Mode's 21-day maximum node lifetime with the rules and
+     * messages AWS's NodePool kind has (measured on an Auto Mode cluster in us-east-1): an {@code expireAfter} of
+     * {@code Never}, or one that with {@code terminationGracePeriod} (24h when the pool doesn't say) comes to more than
+     * 21 days. A value that isn't a duration is refused by its pattern. A pool within them is accepted, and one without
+     * an {@code expireAfter} is stored with 336h.
+     */
+    @Test
+    void aNodePoolThatWouldOutliveTwentyOneDaysIsRefused() {
+        EksTestNode node = clusterWithAnUnschedulablePod("10.73");
+        String defaulted = "the sum of expireAfter and terminationGracePeriod (defaulted to 24h) may not exceed 21 days";
+        String conversion = "type conversion error from 'string' to 'google.protobuf.Duration' evaluating rule: "
+                + defaulted;
+
+        // As on AWS, Never fails the defaulted rule's conversion too, so both lines come back.
+        assertEquals(List.of(conversion, "expireAfter may not be set to Never"),
+                refusal(node, "never", "expireAfter: Never"));
+        assertEquals(List.of(defaulted), refusal(node, "longer", "expireAfter: 481h"));
+        assertEquals(List.of("the sum of expireAfter and terminationGracePeriod may not exceed 21 days"),
+                refusal(node, "graceful", "expireAfter: 400h\n      terminationGracePeriod: 200h"));
+        assertEquals(List.of("spec.template.spec.expireAfter in body should match '^(([0-9]+(s|m|h))+|Never)$'",
+                conversion), refusal(node, "soon", "expireAfter: soon"));
+        node.apply(pool("most", "expireAfter: 480h"));
+        node.apply(pool("defaulted", ""));
+        assertEquals("336h 480h", node.kubectlOutput("get", "nodepool", "defaulted", "most",
+                "-o", "jsonpath={.items[*].spec.template.spec.expireAfter}"));
+    }
+
+    private static String pool(String name, String lifetime) {
+        return """
+                apiVersion: karpenter.sh/v1
+                kind: NodePool
+                metadata:
+                  name: %s
+                spec:
+                  template:
+                    spec:
+                      %s
+                      nodeClassRef: {group: eks.amazonaws.com, kind: NodeClass, name: default}""".formatted(name,
+                lifetime);
+    }
+
+    /**
+     * Applies a pool that must be refused, returning the messages the API server refuses it with, one for each field
+     * error, without the value an older API server names ({@code "object": }) before a rule's message.
+     */
+    private static List<String> refusal(EksTestNode node, String name, String lifetime) {
+        ContainerExec.Result result = node.exec("sh", "-c", "cat << 'EOF' | kubectl apply -f -\n"
+                + pool(name, lifetime) + "\nEOF");
+        assertEquals(1, result.exitCode(), result::summary);
+        String marker = "Invalid value: ";
+        return result.stderr().lines().filter(line -> line.contains(marker)).map(line -> {
+            String message = line.substring(line.indexOf(marker) + marker.length());
+            return message.startsWith("\"") ? message.substring(message.indexOf("\": ") + 3) : message;
+        }).toList();
+    }
+
     @Test
     void anUnschedulablePodGetsANodeOfItsPoolWhichGoesWithCompute() {
         EksTestNode node = clusterWithAnUnschedulablePod("10.71");
@@ -152,11 +210,11 @@ class EksAutoModeNodesDockerNightlyIntegrationTest {
         Instance instance = launched.getFirst();
         assertEquals(subnet, instance.getSubnetId());
         Map<String, String> tags = instance.getTags().stream().collect(Collectors.toMap(Tag::getKey, Tag::getValue));
-        // Tagged with its NodeClaim's name too, as Karpenter tags the instances it launches.
+        // Tagged as AWS tags an Auto Mode instance (measured), with no tag naming its NodeClaim.
         String claim = EksAutoModeNodeClaims.name("general-purpose", instance.getInstanceId());
-        assertEquals(Map.of("eks:eks-cluster-name", cluster.getName(), "eks:kubernetes-node-pool-name", "general-purpose",
-                "eks:kubernetes-node-class-name", "default", "kubernetes.io/cluster/" + cluster.getName(), "owned",
-                "aws:ec2:managed-launch", "eks-auto", EksAutoModeCompute.NODECLAIM_TAG, claim), tags);
+        assertEquals(Map.of("eks:eks-cluster-name", cluster.getName(), "aws:eks:cluster-name", cluster.getName(),
+                "eks:kubernetes-node-pool-name", "general-purpose", "eks:kubernetes-node-class-name", "default",
+                "kubernetes.io/cluster/" + cluster.getName(), "owned", "aws:ec2:managed-launch", "eks-auto"), tags);
         InstanceProfile profile = RequestScopes.callAs(ACCOUNT, REGION, () -> iam.listInstanceProfiles(
                 "/eks/" + REGION + "/" + cluster.getName() + "/")).getFirst();
         assertEquals(List.of(role), profile.getRoleNames());

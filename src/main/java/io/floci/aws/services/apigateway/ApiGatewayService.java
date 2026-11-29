@@ -1617,6 +1617,20 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
     }
 
     /**
+     * One {@code GetApiKeys} page. {@code name} keeps the keys whose name starts with it and
+     * {@code customerId} the keys of that customer; the filtered keys are then paged.
+     */
+    public PaginatedResult<ApiKey> getApiKeyPage(String region, String name, String customerId, Integer limit,
+                                                 String position) {
+        List<ApiKey> keys = getApiKeys(region).stream()
+                .filter(key -> name == null || name.isEmpty()
+                        || (key.getName() != null && key.getName().startsWith(name)))
+                .filter(key -> customerId == null || customerId.isEmpty() || customerId.equals(key.getCustomerId()))
+                .toList();
+        return pageById(keys, ApiKey::getId, limit, position);
+    }
+
+    /**
      * Deleting a key detaches it from every usage plan, matching AWS. Usage plan keys hold their own
      * copy of the key value, so leaving the associations behind would keep a deleted key working as a
      * credential on the data plane and keep it listed by GetUsagePlanKeys. Under the plan lock, so

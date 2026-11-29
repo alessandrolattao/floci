@@ -4096,6 +4096,63 @@ def test_the_callers_permissions_check_each_action_on_the_repository_their_words
         r.caller_permission_resources("svc:CopyPackageVersions", read, missing, known, REPOSITORIES, {"svc": copy})
 
 
+REDRIVE = {"groups": [
+    {"resource": "source queue", "actions": ["svc:StartMessageMoveTask", "svc:CancelMessageMoveTask",
+                                             "svc:ListMessageMoveTasks", "svc:ReceiveMessage",
+                                             "svc:GetQueueAttributes"]},
+    {"resource": "destination queue", "actions": ["svc:SendMessage"]},
+    {"resource": "KMS keys", "actions": ["kms:Decrypt"]},
+    {"resource": "source queue", "actions": ["svc:StartMessageMoveTask", "svc:ReceiveMessage"]}]}
+QUEUE_ACTIONS = {f"svc:{name}": ["queue"] for name in ("StartMessageMoveTask", "CancelMessageMoveTask",
+                                                         "ListMessageMoveTasks", "ReceiveMessage", "SendMessage",
+                                                         "GetQueueAttributes")}
+START = {"svc:StartMessageMoveTask", "svc:ReceiveMessage", "svc:SendMessage"}
+
+
+def test_each_authorized_action_is_checked_on_the_member_its_groups_words_name():
+    read = [{"types": ["queue"], "arn": "DestinationArn"}, {"types": ["queue"], "arn": "SourceArn"}]
+    # The operation's own action first, the others in the groups' order.
+    assert r.group_permission_resources("svc:StartMessageMoveTask", "svc:StartMessageMoveTask", read, REDRIVE,
+                                        QUEUE_ACTIONS, START) == (
+        [{"types": ["queue"], "arn": "SourceArn", "action": "svc:StartMessageMoveTask"},
+         {"types": ["queue"], "arn": "SourceArn", "action": "svc:ReceiveMessage"},
+         {"types": ["queue"], "arn": "DestinationArn", "action": "svc:SendMessage"}],
+        {"svc:StartMessageMoveTask": ["queue"], "svc:ReceiveMessage": ["queue"], "svc:SendMessage": ["queue"]})
+    listed = [{"types": ["queue"], "arn": "SourceArn"}]
+    assert r.group_permission_resources("svc:ListMessageMoveTasks", "svc:ListMessageMoveTasks", listed, REDRIVE,
+                                        QUEUE_ACTIONS, {"svc:ListMessageMoveTasks", "svc:GetQueueAttributes"})[0] == [
+        {"types": ["queue"], "arn": "SourceArn", "action": "svc:ListMessageMoveTasks"},
+        {"types": ["queue"], "arn": "SourceArn", "action": "svc:GetQueueAttributes"}]
+
+
+def test_an_operation_its_own_action_authorizes_alone_or_a_group_does_not_cover_keeps_its_reading():
+    read = [{"type": "queue", "fill": {}, "find": ["QueueUrl"]}]
+    assert r.group_permission_resources("svc:ReceiveMessage", "svc:ReceiveMessage", read, REDRIVE, QUEUE_ACTIONS,
+                                        {"svc:ReceiveMessage"}) == (read, None)
+    assert r.group_permission_resources("svc:PurgeQueue", "svc:PurgeQueue", read, REDRIVE, QUEUE_ACTIONS,
+                                        {"svc:PurgeQueue", "svc:ReceiveMessage"}) == (read, None)
+    # A request with no member the words name, as a task handle, keeps the rules' reading.
+    assert r.group_permission_resources("svc:CancelMessageMoveTask", "svc:CancelMessageMoveTask", [], REDRIVE,
+                                        QUEUE_ACTIONS, {"svc:CancelMessageMoveTask", "svc:ReceiveMessage"}) == (
+        [], None)
+
+
+def test_groups_the_reference_does_not_bear_out_are_refused():
+    read = [{"types": ["queue"], "arn": "DestinationArn"}, {"types": ["queue"], "arn": "SourceArn"}]
+    split = {"groups": REDRIVE["groups"] + [{"resource": "destination queue", "actions": ["svc:ReceiveMessage"]}]}
+    with pytest.raises(ValueError, match="group svc:ReceiveMessage under the source queue and the destination queue"):
+        r.group_permission_resources("svc:StartMessageMoveTask", "svc:StartMessageMoveTask", read, split,
+                                     QUEUE_ACTIONS, START)
+    known = {action: kinds for action, kinds in QUEUE_ACTIONS.items() if action != "svc:ReceiveMessage"}
+    with pytest.raises(ValueError, match="check svc:ReceiveMessage, which the Service Reference does not have"):
+        r.group_permission_resources("svc:StartMessageMoveTask", "svc:StartMessageMoveTask", read, REDRIVE, known,
+                                     START)
+    untyped = {**QUEUE_ACTIONS, "svc:SendMessage": ["topic"]}
+    with pytest.raises(ValueError, match="no type the Service Reference gives that action"):
+        r.group_permission_resources("svc:StartMessageMoveTask", "svc:StartMessageMoveTask", read, REDRIVE,
+                                     untyped, START)
+
+
 def test_an_example_arn_with_a_variable_empty_names_it_empty_for_a_request_leaving_its_member_out():
     package = {"type": "package", "fill": {"DomainName": "domain", "PackageFormat": "format", "PackageName": "package",
                                            "PackageNamespace": "namespace", "RepositoryName": "repository"},
