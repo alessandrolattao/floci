@@ -68,16 +68,22 @@ import java.util.Optional;
  * of a landing zone or an enabled control; GuardDuty, for the tags of a detector or a Malware Protection plan; Cloud
  * Map, for the tags of a namespace or a service; Elastic Load Balancing, for the tags of a load balancer, a target
  * group, a listener, a rule or a Classic Load Balancer; SQS, for the tags of a queue; SNS, for the tags of a topic;
- * Kinesis Data Streams, for the tags of a stream or a consumer; EventBridge Pipes, for the tags of a pipe; Aurora DSQL,
+ * Kinesis Data Streams, for the tags of a stream or a consumer; Kinesis Video Streams, for the stream a name names,
+ * whose creation time it minted, and the tags of a stream; EventBridge Pipes, for the tags of a pipe; Aurora DSQL,
  * for the tags of a cluster; EKS, for the tags of a cluster, a node group, a Fargate profile, an add-on, a Pod Identity
  * association or an access entry; Resource Groups, for the tags of a group; CloudWatch Logs, for a delivery, the
  * delivery destinations of a delivery source and the tags of a log group, a destination, a delivery source, a
  * delivery destination or a delivery; Pricing Calculator, for the tags of a workload estimate; Amazon Managed Service
  * for Prometheus, for the tags of a workspace or a rule groups namespace; AWS Config, for the config rule,
  * configuration recorder or conformance pack a name names, whose id it minted; Transcribe, for the tags of a
- * transcription job or a vocabulary); looked up lazily by
- * {@code ResourceArnBuilder} and {@code IamConditionContextResolver} through {@code Instance<StoredResourceArns>} for
- * the namespace a request or an ARN is of, so IAM never depends on that service directly.</p>
+ * transcription job or a vocabulary; Amazon MSK, for the tags of a cluster; Amazon MWAA, for the tags of an
+ * environment; CloudWatch RUM, for the tags of an app monitor; Amazon AppIntegrations, for the data integration a
+ * name names, whose id it minted, and the tags of an event integration or a data integration; AWS IoT, for the tags
+ * of a policy, a topic rule, an authorizer, a domain configuration, a package or a package version, and the domain
+ * configuration a name names, whose id it minted; AWS Marketplace, for the tags of a catalog entity, a change set or
+ * a deployment parameter); looked up lazily
+ * by {@code ResourceArnBuilder} and {@code IamConditionContextResolver} through {@code Instance<StoredResourceArns>}
+ * for the namespace a request or an ARN is of, so IAM never depends on that service directly.</p>
  *
  * <p>Each answer is a lookup of what the service holds, asked for by an entry of the generated table ({@code find},
  * {@code through}, a default, {@code forwarded}, a type's {@code resourceTagKeys}): never a fact about what an operation acts on, which the table alone

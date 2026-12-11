@@ -1,7 +1,5 @@
 package io.floci.aws.services.ses;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -40,6 +38,8 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.apache.james.mime4j.dom.Message;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.net.URI;
 import java.net.URLEncoder;
@@ -54,6 +54,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -458,6 +459,12 @@ public class SesService {
             mime = SmtpRelay.encodeMime(simpleRelayMessage(request, content, effectiveReturnPath, messageId,
                     request.toAddresses(), request.ccAddresses(), null));
             Message parsedMime = SesMimeParser.parse(mime);
+            if (parsedMime == null) {
+                // Floci assembles this message itself, so it fails to parse only past the MimeMessages
+                // limits (more parts than attachments SES mail carries, or too many header bytes); it is
+                // refused rather than sent without its attachments screened.
+                throw new AwsException("InvalidParameterValue", "Message could not be parsed.", 400);
+            }
             rejectBlockedAttachments(parsedMime);
             SesContentScan.Result scan = SesContentScan.scan(mime, parsedMime);
             if (scan == SesContentScan.Result.UNREADABLE) {
@@ -1391,6 +1398,39 @@ public class SesService {
         return tags;
     }
 
+    /**
+     * The ARN of the caller's tenant named {@code tenantName} in {@code region}, read in place; empty when there is
+     * none. IAM reads it for a request naming a tenant by its name, whose ARN ends in the id SES minted.
+     */
+    public Optional<String> tenantArn(String tenantName, String region) {
+        return tenantService.storedArn(tenantName, region, callerAccountId());
+    }
+
+    /**
+     * The tags of the identity, configuration set, template, contact list, custom verification email template,
+     * dedicated IP pool or tenant the ARN names, in the account and Region it names, as {@code ListTagsForResource}
+     * reads them; empty for an ARN of another account or with no Region, of a kind SES does not tag, or naming no
+     * resource it holds. Read in place, as each domain's {@code storedTags} reads it: the lookup the tag operations
+     * make moves a pre-multi-account entry into the caller's account, which a read made before the request is allowed
+     * must not do. Every tag change stores a new list, so the copy each domain hands back is of one whole set.
+     */
+    public Map<String, String> storedTags(String arn) {
+        try {
+            ResourceRef ref = parseSesArn(arn);
+            if (!ref.account().equals(callerAccountId()) || ref.region().isBlank()) {
+                return Map.of();
+            }
+            Map<String, String> tags = new LinkedHashMap<>();
+            for (Tag tag : taggableDomains.get(ref.type()).storedTags(ref.name(), ref.region(), ref.account())) {
+                tags.put(tag.key(), tag.value());
+            }
+            return tags;
+        } catch (AwsException expected) {
+            // An ARN that names no resource SES holds has no stored tags for IAM to read.
+            return Map.of();
+        }
+    }
+
     public void tagResource(String arn, String region, List<Tag> newTags) {
         ResourceRef ref = parseSesArn(requireResourceArnMember(arn));
         requireCallerAccount(ref);
@@ -1407,6 +1447,25 @@ public class SesService {
         List<Tag> tags = newTags == null ? List.of() : newTags;
         SesTags.validate(tags);
         domain.tag(ref.name(), region, tags);
+    }
+
+    /**
+     * Checks, without writing, a tag change made as {@code UntagResource} of {@code removedKeys}
+     * followed by {@code TagResource} of {@code added}: the incoming tags pass the checks
+     * {@code TagResource} applies, and the resulting set stays within the 50-tag ceiling. Lets a
+     * caller refuse the change before any of it is applied.
+     */
+    public void checkTagChange(List<Tag> existing, List<String> removedKeys, List<Tag> added) {
+        SesTags.validate(added);
+        Map<String, String> result = new LinkedHashMap<>();
+        for (Tag tag : existing) {
+            result.put(tag.key(), tag.value());
+        }
+        removedKeys.forEach(result::remove);
+        for (Tag tag : added) {
+            result.put(tag.key(), tag.value());
+        }
+        SesTags.validateMergedCount(result.size());
     }
 
     public void untagResource(String arn, String region, List<String> tagKeys) {
@@ -1740,13 +1799,18 @@ public class SesService {
             throw new AwsException("InvalidParameterValue", "Source email is required.", 400);
         }
         requireBulkDestinationCount(sizeOf(request.entries()));
+        // A request in which no entry names a recipient is answered entry by entry, whatever its
+        // tenant and even when its configuration set is unknown or paused (probe-confirmed on
+        // SendBulkEmail, and for the configuration set on SendBulkTemplatedEmail too).
+        if (!anyBulkRecipient(request.entries())) {
+            return emptyDestinationResults(request);
+        }
         // SendBulkEmail refuses a DISABLED tenant before it looks up the configuration set, unlike
-        // SendEmail, and a request in which no entry names a recipient skips the gate altogether,
-        // even for an unknown tenant: each entry is answered on its own instead (probe-confirmed).
-        Tenant tenant = anyBulkRecipient(request.entries())
-                ? requireSendingTenant(request.tenantName(), request.region(), null, () -> null)
-                : null;
-        configSetService.validateForSending(request.configurationSetName(), request.region());
+        // SendEmail (probe-confirmed).
+        Tenant tenant = requireSendingTenant(request.tenantName(), request.region(), null, () -> null);
+        // A bulk send looks the configuration set up here and refuses a paused one only after the
+        // sender check, unlike a single send (probe-confirmed).
+        configSetService.requireExistsForSending(request.configurationSetName(), request.region());
         if (!request.recipientLimitPerEntry()) {
             for (BulkEmailEntry entry : request.entries()) {
                 int recipientCount = recipientCount(entry);
@@ -1758,26 +1822,19 @@ public class SesService {
             }
         }
 
-        // When no entry names a recipient, SES answers every entry the same, whatever its lists hold
-        // (probe-confirmed for null elements, empty lists and an empty Destination). No sender is
-        // checked then, so a paused account is still refused (unprobed).
-        if (!anyBulkRecipient(request.entries())) {
-            accountService.requireAccountSendingEnabled(request.region());
-            return request.entries().stream()
-                    .map(entry -> BulkEmailEntryResult.failure(BulkEmailEntryResult.Status.INVALID_PARAMETER,
-                            "Destination cannot be empty"))
-                    .toList();
-        }
         if (request.templateName() != null) {
             SesTemplateService.requireSendTemplateName(request.templateName());
         }
         // The sender and return path are checked once for the whole call, then a stored template is
         // looked up, then the tenant associations, as on a single send (probe-confirmed). A paused
         // account is refused after the sender check (probe-confirmed); placing it ahead of the
-        // template lookup is a choice.
+        // template lookup is a choice. A paused configuration set is refused after the sender check
+        // too (probe-confirmed); placing it ahead of the paused account, as on a single send, is a
+        // choice.
         requireVerifiedSenders(List.of(
                 new SendingAddress(request.source(), request.sourceArn()),
                 new SendingAddress(request.returnPath(), request.returnPathArn())), request.region());
+        configSetService.requireSendingNotPaused(request.configurationSetName(), request.region());
         accountService.requireAccountSendingEnabled(request.region());
         EmailContent.InlineTemplate template = switch (request.defaultContent()) {
             case EmailContent.Template stored -> templateService.inline(stored, request.region());
@@ -1837,6 +1894,17 @@ public class SesService {
             }
         }
         return results;
+    }
+
+    // When no entry names a recipient, SES answers every entry the same, whatever its lists hold
+    // (probe-confirmed for null elements, empty lists and an empty Destination). No sender is
+    // checked then, so a paused account is still refused (unprobed).
+    private List<BulkEmailEntryResult> emptyDestinationResults(SendBulkEmailRequest request) {
+        accountService.requireAccountSendingEnabled(request.region());
+        return request.entries().stream()
+                .map(entry -> BulkEmailEntryResult.failure(BulkEmailEntryResult.Status.INVALID_PARAMETER,
+                        "Destination cannot be empty"))
+                .toList();
     }
 
     private static boolean anyBulkRecipient(List<BulkEmailEntry> entries) {
@@ -1961,7 +2029,7 @@ public class SesService {
             return replacement;
         }
         ObjectNode merged = ((ObjectNode) defaults).deepCopy();
-        replacement.fields().forEachRemaining(e -> merged.set(e.getKey(), e.getValue()));
+        replacement.properties().iterator().forEachRemaining(e -> merged.set(e.getKey(), e.getValue()));
         return merged;
     }
 }

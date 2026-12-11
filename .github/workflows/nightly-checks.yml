@@ -78,8 +78,8 @@ jobs:
     # EmrClusterShrinkNightlyIntegrationTest's sixteen-minute method and two-minute setup, and
     # EmrContainersSparkNightlyIntegrationTest's three six-minute methods, eleven-minute method, two-minute setup before
     # each and 21-minute image pull, EmrContainersGatewayNightlyIntegrationTest's twenty-four-minute, seven-minute and
-    # eighteen-minute methods and 21-minute image pull, and EmrTrinoNightlyIntegrationTest's four seven-minute
-    # methods and ten-minute image pull, 208 minutes. docker-e2e holds the *DockerNightlyIntegrationTest
+    # eighteen-minute methods and 21-minute image pull, and EmrTrinoNightlyIntegrationTest's six seven-minute
+    # methods and ten-minute image pull, 222 minutes. docker-e2e holds the *DockerNightlyIntegrationTest
     # classes, about 23 minutes of tests on 2026-11-23 when they still ran in the shards. A check added, or a bound
     # raised, raises its group's timeout with it, so a slow check fails with its own message.
     strategy:
@@ -106,7 +106,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: '25'
           distribution: 'temurin'

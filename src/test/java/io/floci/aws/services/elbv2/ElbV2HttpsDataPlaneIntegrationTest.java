@@ -31,7 +31,6 @@ import org.junit.jupiter.api.TestMethodOrder;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLHandshakeException;
-import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
@@ -744,9 +743,11 @@ class ElbV2HttpsDataPlaneIntegrationTest {
     }
 
     private static void awaitPlainResponse(String host, int port, String body) {
-        await().ignoreException(ConnectException.class)
-                .atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(100)).untilAsserted(() ->
-                assertPlainResponse(host, port, body));
+        ElbV2TlsReadiness.await(() -> {
+            HttpResult response = parseResponse(ElbV2TlsReadiness.plainExchange(port, 2000, requestTo(host)));
+            assertEquals(200, response.statusCode());
+            assertEquals(body, response.body());
+        });
     }
 
     @Test
@@ -1681,7 +1682,10 @@ class ElbV2HttpsDataPlaneIntegrationTest {
     private static HttpsResult awaitHttpsAtPort(String host, int port, Certificate... trustedCertificates) {
         HttpsResult[] result = new HttpsResult[1];
         ElbV2TlsReadiness.await(() -> {
-                    result[0] = httpsRequest(host, port, trustedCertificates);
+                    try (SSLSocket socket = ElbV2TlsReadiness.connect(
+                            () -> openTlsConnection(host, port, trustedCertificates))) {
+                        result[0] = httpsRequest(socket, host);
+                    }
                 });
         return result[0];
     }
@@ -1689,50 +1693,44 @@ class ElbV2HttpsDataPlaneIntegrationTest {
     private static void awaitHttpsMaterial(String host, int status, String body, Certificate expected,
                                           Certificate... trustedCertificates) {
         ElbV2TlsReadiness.await(() -> {
-                    HttpsResult response = httpsRequest(host, HTTPS_PORT, trustedCertificates);
-                    assertEquals(status, response.statusCode());
-                    assertEquals(body, response.body());
-                    assertPeerCertificate(response.session(), expected, host);
+                    try (SSLSocket socket = ElbV2TlsReadiness.connect(
+                            () -> openTlsConnection(host, HTTPS_PORT, trustedCertificates))) {
+                        HttpsResult response = httpsRequest(socket, host);
+                        assertEquals(status, response.statusCode());
+                        assertEquals(body, response.body());
+                        assertPeerCertificate(response.session(), expected, host);
+                    }
                 });
     }
 
     private static HttpsResult httpsRequest(String host, int port, Certificate... certificates) throws Exception {
         try (SSLSocket socket = openTlsConnection(host, port, certificates)) {
-            HttpResult response = request(socket, host);
-            return new HttpsResult(response.statusCode(), response.body(), socket.getSession());
+            return httpsRequest(socket, host);
         }
+    }
+
+    private static HttpsResult httpsRequest(SSLSocket socket, String host) throws IOException {
+        HttpResult response = request(socket, host);
+        return new HttpsResult(response.statusCode(), response.body(), socket.getSession());
     }
 
     private static SSLSocket openTlsConnection(String host, int port, Certificate... certificates) throws Exception {
-        SSLContext context = trustedContext(certificates);
-        Socket transport = new Socket();
-        try {
-            transport.connect(new InetSocketAddress("127.0.0.1", port), 2000);
-            SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket(transport, host, port, true);
-            try {
-                socket.setSoTimeout(2000);
-                SSLParameters parameters = socket.getSSLParameters();
-                parameters.setEndpointIdentificationAlgorithm("HTTPS");
-                socket.setSSLParameters(parameters);
-                socket.startHandshake();
-                return socket;
-            } catch (Exception failure) {
-                try (socket) {
-                    throw failure;
-                }
-            }
-        } catch (Exception failure) {
-            try (transport) {
-                throw failure;
-            }
-        }
+        return ElbV2TlsReadiness.openTlsConnection(trustedContext(certificates), host, port, 2000, "HTTPS");
     }
 
     private static HttpResult request(Socket socket, String host) throws IOException {
-        socket.getOutputStream().write(("GET / HTTP/1.1\r\nHost: " + host
-                + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+        socket.getOutputStream().write(requestTo(host));
         socket.getOutputStream().flush();
-        String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        return parseResponse(socket.getInputStream().readAllBytes());
+    }
+
+    private static byte[] requestTo(String host) {
+        return ("GET / HTTP/1.1\r\nHost: " + host
+                + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static HttpResult parseResponse(byte[] served) {
+        String response = new String(served, StandardCharsets.UTF_8);
         int headersEnd = response.indexOf("\r\n\r\n");
         assertTrue(headersEnd >= 0, "Incomplete HTTP response: " + response);
         String statusLine = response.substring(0, response.indexOf("\r\n"));

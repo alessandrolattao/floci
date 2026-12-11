@@ -1,13 +1,12 @@
 package io.floci.aws.services.ses;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsPartitions;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.SmithyValidationErrors;
-import io.floci.aws.core.storage.StorageBackend;
+import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ses.model.ArchivingOptions;
 import io.floci.aws.services.ses.model.CloudWatchDimensionConfiguration;
@@ -20,9 +19,11 @@ import io.floci.aws.services.ses.model.SuppressionOptions;
 import io.floci.aws.services.ses.model.Tag;
 import io.floci.aws.services.ses.model.TrackingOptions;
 import io.floci.aws.services.ses.model.VdmOptions;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -205,6 +206,20 @@ public class SesConfigurationSetService implements SesTaggable {
      * storing/relaying the message and skipping event publishing later.
      */
     public void validateForSending(String configurationSetName, String region) {
+        requireExistsForSending(configurationSetName, region);
+        requireSendingNotPaused(configurationSetName, region);
+    }
+
+    /** The existence gate of {@link #validateForSending} alone, for a send that pauses later. */
+    public void requireExistsForSending(String configurationSetName, String region) {
+        if (configurationSetName == null || configurationSetName.isBlank()) {
+            return;
+        }
+        get(configurationSetName, region);
+    }
+
+    /** The sending-paused gate of {@link #validateForSending} alone. */
+    public void requireSendingNotPaused(String configurationSetName, String region) {
         if (configurationSetName == null || configurationSetName.isBlank()) {
             return;
         }
@@ -375,6 +390,14 @@ public class SesConfigurationSetService implements SesTaggable {
         cs.getTrackingOptions().setCustomRedirectDomain(customRedirectDomain);
         save(cs, region);
         LOG.infov("Updated TrackingOptions on configuration set {0} in region {1}", configSetName, region);
+    }
+
+    @Override
+    public List<Tag> storedTags(String name, String region, String accountId) {
+        return AccountAwareStorageBackend.readInAccount(configSetStore, accountId, configSetKey(region, name))
+                .map(ConfigurationSet::getTags)
+                .<List<Tag>>map(ArrayList::new)
+                .orElse(List.of());
     }
 
     /** The ARN-dispatched tag operations, sharing the store behind {@code CreateConfigurationSet.Tags}. */

@@ -65,6 +65,38 @@ class KmsIntegrationTest {
         RestAssuredJsonUtils.configureAwsContentTypes();
     }
 
+    /** CreateKey reads MultiRegion as KMS's deserializer reads a boolean, the reading its IAM condition key has. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '`', value = {
+            "true | true", "\"true\" | true", "\"YES\" | true", "\"y\" | true", "\"1\" | true",
+            "false | false", "null | false", "\"false\" | false", "\"No\" | false", "\"0\" | false"
+    })
+    void createKeyReadsMultiRegionAsTheDeserializerReadsABoolean(String value, boolean multiRegion) {
+        createKeyWithMultiRegion(value)
+                .statusCode(200)
+                .body("KeyMetadata.MultiRegion", equalTo(multiRegion))
+                .body("KeyMetadata.KeyId", multiRegion ? startsWith("mrk-") : not(startsWith("mrk-")));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '`', value = {
+            "\"maybe\" | STRING_VALUE can not be converted to an Boolean",
+            "1 | NUMBER_VALUE can not be converted to a Boolean",
+            "1.5 | DECIMAL_VALUE cannot be converted to Boolean",
+            "[true] | Start of list found where not expected",
+            "{} | Start of structure or map found where not expected."
+    })
+    void createKeyRefusesAMultiRegionValueThatIsNotABoolean(String value, String message) {
+        createKeyWithMultiRegion(value)
+                .statusCode(400)
+                .body("__type", equalTo("SerializationException"))
+                .body("message", equalTo(message));
+    }
+
+    private static ValidatableResponse createKeyWithMultiRegion(String value) {
+        return callKms("CreateKey", "{\"MultiRegion\": " + value + "}").then();
+    }
+
     @Test
     void replicateKeyReturnsMultiRegionMetadataThroughJsonHandler() {
         String keyId = given()
@@ -618,6 +650,32 @@ class KmsIntegrationTest {
                 .statusCode(200)
                 .body("KeyMetadata.Enabled", equalTo(true))
                 .body("KeyMetadata.KeyState", equalTo("Enabled"));
+    }
+
+    @Test
+    void scheduleKeyDeletionAnswersTheKeyStateAndTheWaitingPeriod() {
+        for (Integer days : new Integer[] {7, null}) {
+            String keyArn = given()
+                    .header("X-Amz-Target", "TrentService.CreateKey")
+                    .contentType(KMS_CONTENT_TYPE)
+                    .body("{\"Description\":\"schedule-deletion-response\"}")
+                    .when().post("/")
+                    .then().statusCode(200)
+                    .extract().path("KeyMetadata.Arn");
+
+            given()
+                    .header("X-Amz-Target", "TrentService.ScheduleKeyDeletion")
+                    .contentType(KMS_CONTENT_TYPE)
+                    .body(days == null ? "{\"KeyId\":\"" + keyArn + "\"}"
+                            : "{\"KeyId\":\"" + keyArn + "\",\"PendingWindowInDays\":" + days + "}")
+                    .when().post("/")
+                    .then()
+                    .statusCode(200)
+                    .body("KeyId", equalTo(keyArn))
+                    .body("KeyState", equalTo("PendingDeletion"))
+                    .body("PendingWindowInDays", equalTo(days == null ? 30 : days))
+                    .body("DeletionDate", notNullValue());
+        }
     }
 
     @Test

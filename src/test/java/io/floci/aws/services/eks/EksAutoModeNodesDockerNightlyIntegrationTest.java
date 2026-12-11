@@ -14,6 +14,7 @@ import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.model.InstanceProfile;
 import io.floci.aws.testing.DockerAvailability;
 import io.floci.aws.testing.EksTestNode;
+import io.floci.aws.testing.MutableClock;
 import io.floci.aws.testing.RdsMockProfile;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
@@ -33,6 +34,7 @@ import java.util.stream.Collectors;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 /**
  * EKS Auto Mode compute on a real k3s node: a pod that asks for the {@code general-purpose} pool's nodes, which the
@@ -70,6 +72,9 @@ class EksAutoModeNodesDockerNightlyIntegrationTest {
 
     @Inject
     EksService eksService;
+
+    @Inject
+    MutableClock clock;
 
     private Cluster cluster;
     private String role;
@@ -285,6 +290,23 @@ class EksAutoModeNodesDockerNightlyIntegrationTest {
                     RequestScopes.runAs(ACCOUNT, REGION, () -> compute.reconcile(cluster, REGION));
                     return nodeName.equals(node.kubectlOutput("get", "pod", "web", "-o", "jsonpath={.spec.nodeName}"));
                 });
+        // Its Lease is renewed as a kubelet renews it, as EksService renews it every 10 seconds, so the node lifecycle
+        // controller keeps it Ready: without it the node is marked Unknown once the controller's grace has passed,
+        // its pod is evicted, and, not Ready, it uses up its pool's disruption budget, so the empty node below would
+        // never go.
+        RequestScopes.runAs(ACCOUNT, REGION, () -> eksClusterManager.renewRegisteredNodes(cluster));
+        String lease = "jsonpath={.spec.holderIdentity} {.spec.leaseDurationSeconds} "
+                + "{.metadata.ownerReferences[0].kind} {.metadata.ownerReferences[0].name}";
+        assertEquals(nodeName + " 40 Node " + nodeName, node.kubectlOutput("get", "lease", "-n", "kube-node-lease",
+                nodeName, "-o", lease));
+        String renewed = node.kubectlOutput("get", "lease", "-n", "kube-node-lease", nodeName, "-o",
+                "jsonpath={.spec.renewTime}");
+        // Each renewal writes a renewTime of its own, to the microsecond.
+        RequestScopes.runAs(ACCOUNT, REGION, () -> eksClusterManager.renewRegisteredNodes(cluster));
+        assertNotEquals(renewed, node.kubectlOutput("get", "lease", "-n", "kube-node-lease", nodeName, "-o",
+                "jsonpath={.spec.renewTime}"));
+        assertEquals("True", node.kubectlOutput("get", "node", nodeName, "-o",
+                "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"));
         node.kubectl("patch", "nodepool", "general-purpose", "--type=merge",
                 "-p", "{\"spec\":{\"disruption\":{\"consolidateAfter\":\"2s\"}}}");
         // Running its workload, the node stays.
@@ -292,7 +314,10 @@ class EksAutoModeNodesDockerNightlyIntegrationTest {
         assertEquals(1, RequestScopes.callAs(ACCOUNT, REGION,
                 () -> compute.instancesOf(cluster, REGION, "pending", "running")).size());
 
-        node.kubectl("delete", "pod", "web", "--grace-period=0", "--force");
+        ContainerExec.Result deleted = node.kubectl("delete", "pod", "web", "--grace-period=0", "--force");
+        assertEquals(0, deleted.exitCode(), deleted::summary);
+        RequestScopes.runAs(ACCOUNT, REGION, () -> compute.reconcile(cluster, REGION));
+        clock.advance(Duration.ofSeconds(2));
 
         await("the empty node is removed").atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofSeconds(2))
                 .ignoreExceptions().until(() -> {

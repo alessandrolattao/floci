@@ -1,17 +1,16 @@
 package io.floci.aws.services.iam;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.Totp;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.services.iam.model.AccessKey;
 import io.floci.aws.services.iam.model.AccountPasswordPolicy;
 import io.floci.aws.services.iam.model.CallerContext;
+import io.floci.aws.services.iam.model.ContextProvider;
+import io.floci.aws.services.iam.model.ContextProviderKeyDefinition;
 import io.floci.aws.services.iam.model.CredentialReport;
 import io.floci.aws.services.iam.model.IamGroup;
 import io.floci.aws.services.iam.model.IamPolicy;
@@ -26,10 +25,14 @@ import io.floci.aws.services.iam.model.SessionCredential;
 import io.floci.aws.services.iam.model.VirtualMfaDevice;
 import io.floci.aws.testing.ManualClock;
 import io.floci.aws.testing.MutableClock;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -469,7 +472,9 @@ class IamServiceTest {
                 "AROATESTROLEID:my-custom-session-name");
 
         SessionCredential stored = sessions.get(accessKeyId).orElseThrow();
-        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper mapper = JacksonConfig.jsonMapperBuilder()
+                .findAndAddModules()
+                .build();
         SessionCredential restored = mapper.readValue(mapper.writeValueAsBytes(stored), SessionCredential.class);
         assertEquals("my-custom-session-name", restored.getRoleSessionName());
         assertEquals("AROATESTROLEID:my-custom-session-name", restored.getAssumedRoleId());
@@ -840,8 +845,8 @@ class IamServiceTest {
 
     /** The Deny every federated session carries: no IAM operation, and no STS operation but GetCallerIdentity. */
     private static void assertFederatedUserLimits(String policy) throws Exception {
-        JsonNode statement = new ObjectMapper().readTree(policy).path("Statement").get(0);
-        assertEquals("Deny", statement.path("Effect").asText());
+        JsonNode statement = JacksonConfig.jsonMapper().readTree(policy).path("Statement").get(0);
+        assertEquals("Deny", statement.path("Effect").asString());
         assertEquals("[\"iam:*\",\"sts:*\"]", statement.path("Action").toString());
     }
 
@@ -1009,7 +1014,9 @@ class IamServiceTest {
                 Instant.now().plusSeconds(3600), null, "000000000000");
         session.setIssuerArn("arn:aws:iam::000000000000:user/alice");
         session.setIssuerUserId("AIDAALICE");
-        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper mapper = JacksonConfig.jsonMapperBuilder()
+                .findAndAddModules()
+                .build();
 
         SessionCredential restored = mapper.readValue(mapper.writeValueAsBytes(session), SessionCredential.class);
 
@@ -1083,13 +1090,13 @@ class IamServiceTest {
         CallerContext context = service.resolveCallerContext("ASIAWITHOUTPOLICY");
         assertEquals(2, context.identityPolicies().size());
         assertFederatedUserLimits(context.identityPolicies().getLast());
-        JsonNode statements = new ObjectMapper().readTree(context.identityPolicies().getFirst()).path("Statement");
+        JsonNode statements = JacksonConfig.jsonMapper().readTree(context.identityPolicies().getFirst()).path("Statement");
         assertEquals(2, statements.size());
         for (JsonNode statement : statements) {
-            assertEquals("Deny", statement.path("Effect").asText());
+            assertEquals("Deny", statement.path("Effect").asString());
         }
-        assertEquals("s3:DeleteObject", statements.get(0).path("Action").asText());
-        assertEquals("s3:PutObject", statements.get(1).path("Action").asText());
+        assertEquals("s3:DeleteObject", statements.get(0).path("Action").asString());
+        assertEquals("s3:PutObject", statements.get(1).path("Action").asString());
         assertNull(context.sessionPolicyDocument());
         assertNull(context.boundaryPolicyDocument());
     }
@@ -1112,7 +1119,9 @@ class IamServiceTest {
         SessionCredential expired = new SessionCredential("ASIAEXPIREDEC2", "secret", "token",
                 "arn:aws:iam::123456789012:role/worker", Instant.now().minusSeconds(1), null, "123456789012");
         expired.setEc2InstanceId("i-expired");
-        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper mapper = JacksonConfig.jsonMapperBuilder()
+                .findAndAddModules()
+                .build();
         SessionCredential restored = mapper.readValue(mapper.writeValueAsBytes(expired), SessionCredential.class);
         assertEquals("i-expired", restored.getEc2InstanceId());
         AccountAwareStorageBackend<SessionCredential> stored = new AccountAwareStorageBackend<>(
@@ -1150,7 +1159,9 @@ class IamServiceTest {
         SessionCredential expired = new SessionCredential("ASIAEXPIREDECS", "secret", "token",
                 "arn:aws:iam::123456789012:role/worker", Instant.now().minusSeconds(1), null, "123456789012");
         expired.setEcsTaskArn("arn:aws:ecs:us-east-1:123456789012:task/cluster/expired");
-        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper mapper = JacksonConfig.jsonMapperBuilder()
+                .findAndAddModules()
+                .build();
         SessionCredential restored = mapper.readValue(mapper.writeValueAsBytes(expired), SessionCredential.class);
         assertEquals("arn:aws:ecs:us-east-1:123456789012:task/cluster/expired", restored.getEcsTaskArn());
         AccountAwareStorageBackend<SessionCredential> stored = new AccountAwareStorageBackend<>(
@@ -2079,10 +2090,10 @@ class IamServiceTest {
         assertEquals("AmazonS3ReadOnlyAccess", policy.getPolicyName());
         assertEquals("v3", policy.getDefaultVersionId());
         assertEquals(IamPolicyEvaluator.Decision.ALLOW,
-                new IamPolicyEvaluator(new com.fasterxml.jackson.databind.ObjectMapper())
+                new IamPolicyEvaluator(JacksonConfig.jsonMapper())
                         .evaluate(List.of(policy.getDefaultDocument()), "s3:GetObject", "arn:aws:s3:::bucket/key"));
         assertEquals(IamPolicyEvaluator.Decision.DENY,
-                new IamPolicyEvaluator(new com.fasterxml.jackson.databind.ObjectMapper())
+                new IamPolicyEvaluator(JacksonConfig.jsonMapper())
                         .evaluate(List.of(policy.getDefaultDocument()), "s3:PutObject", "arn:aws:s3:::bucket/key"));
     }
 
@@ -2092,7 +2103,7 @@ class IamServiceTest {
                 AwsManagedPolicies.arnPrefix("aws") + "/AmazonS3ReadOnlyAccess");
         IamPolicy administrator = iamService.getPolicy(
                 AwsManagedPolicies.arnPrefix("aws") + "/AdministratorAccess");
-        IamPolicyEvaluator evaluator = new IamPolicyEvaluator(new ObjectMapper());
+        IamPolicyEvaluator evaluator = new IamPolicyEvaluator(JacksonConfig.jsonMapper());
 
         assertEquals(IamPolicyEvaluator.Decision.DENY,
                 evaluator.evaluate(List.of(s3ReadOnly.getDefaultDocument()),
@@ -2114,7 +2125,7 @@ class IamServiceTest {
         iamService.putUserPermissionsBoundary(user.getUserName(), boundaryArn);
 
         CallerContext caller = iamService.resolvePrincipalContext(user.getArn());
-        IamPolicyEvaluator evaluator = new IamPolicyEvaluator(new ObjectMapper());
+        IamPolicyEvaluator evaluator = new IamPolicyEvaluator(JacksonConfig.jsonMapper());
 
         assertEquals(IamPolicyEvaluator.Decision.ALLOW,
                 evaluator.evaluate(caller, null, "s3:GetObject", "arn:aws:s3:::bucket/key", null));
@@ -3367,7 +3378,7 @@ class IamServiceTest {
                 new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(),
                 new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(),
                 new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(),
-                new RegionResolver("us-east-1", "000000000000"), true, accessKeyId, null, Map.of(),
+                new RegionResolver("us-east-1", "000000000000"), true, accessKeyId, null, null, Map.of(),
                 Clock.systemUTC());
         service.seedDefaults();
         return service;
@@ -3759,6 +3770,95 @@ class IamServiceTest {
         Map<String, String> remaining = iamService.listOpenIDConnectProviderTags(provider.getArn());
         assertEquals(1, remaining.size());
         assertEquals("platform", remaining.get("team"));
+    }
+
+    @Test
+    void openIDConnectProviderTrustedIdentityPropagationLifecycleAndValidation() {
+        String instanceArn = "arn:aws:sso:::instance/ssoins-1234567890abcdef";
+        ContextProvider initial = new ContextProvider("sub", "user", null,
+                List.of(new ContextProviderKeyDefinition("dept", "department")));
+
+        // IdentityCenterInstanceArn without ContextProvider is refused.
+        assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                iamService.createOpenIDConnectProvider(OIDC_URL, List.of(), List.of(THUMBPRINT),
+                        Map.of(), null, instanceArn)).getErrorCode());
+
+        // SubjectTypeValue and SubjectTypeSourceKey are mutually exclusive.
+        ContextProvider bothSubjectTypes = new ContextProvider("sub", "user", "kind", List.of());
+        assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                iamService.createOpenIDConnectProvider(OIDC_URL, List.of(), List.of(THUMBPRINT),
+                        Map.of(), bothSubjectTypes, null)).getErrorCode());
+
+        // Invalid key characters (leading space, double space, disallowed char) are refused.
+        for (String badKey : List.of(" sub", "sub ", "a  b", "sub<bad>")) {
+            ContextProvider invalid = new ContextProvider(badKey, null, null, List.of());
+            assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                    iamService.createOpenIDConnectProvider(OIDC_URL, List.of(), List.of(THUMBPRINT),
+                            Map.of(), invalid, null)).getErrorCode());
+        }
+
+        OpenIDConnectProvider created = iamService.createOpenIDConnectProvider(
+                OIDC_URL, List.of("sts.amazonaws.com"), List.of(THUMBPRINT), Map.of(), initial, instanceArn);
+        assertEquals("sub", created.getContextProvider().getSubjectSourceKey());
+        assertEquals("user", created.getContextProvider().getSubjectTypeValue());
+        assertEquals(1, created.getContextProvider().getKeyDefinitionList().size());
+        assertEquals(instanceArn, created.getIdentityCenterInstanceArn());
+
+        // Conflicting update requests are refused with InvalidInput.
+        ContextProvider replacement = new ContextProvider("email", null, "account_type",
+                List.of(new ContextProviderKeyDefinition("role", null)));
+        assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                iamService.updateOpenIDConnectProvider(created.getArn(), replacement, null, true, false))
+                .getErrorCode());
+        assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                iamService.updateOpenIDConnectProvider(created.getArn(), null, instanceArn, false, true))
+                .getErrorCode());
+        assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                iamService.updateOpenIDConnectProvider(created.getArn(), replacement, instanceArn, false, false))
+                .getErrorCode());
+        assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                iamService.updateOpenIDConnectProvider(created.getArn(), replacement, null, false, true))
+                .getErrorCode());
+        // Cannot remove ContextProvider while an instance is associated.
+        assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                iamService.updateOpenIDConnectProvider(created.getArn(), null, null, true, false))
+                .getErrorCode());
+
+        // Snapshot before update stays intact when an update replaces the provider atomically.
+        OpenIDConnectProvider beforeUpdate = iamService.getOpenIDConnectProvider(created.getArn());
+        iamService.updateOpenIDConnectProvider(created.getArn(), replacement, null, false, false);
+        assertEquals("sub", beforeUpdate.getContextProvider().getSubjectSourceKey());
+
+        OpenIDConnectProvider afterContextUpdate = iamService.getOpenIDConnectProvider(created.getArn());
+        assertEquals("email", afterContextUpdate.getContextProvider().getSubjectSourceKey());
+        assertNull(afterContextUpdate.getContextProvider().getSubjectTypeValue());
+        assertEquals("account_type", afterContextUpdate.getContextProvider().getSubjectTypeSourceKey());
+        assertEquals(instanceArn, afterContextUpdate.getIdentityCenterInstanceArn());
+
+        // Remove instance first, then remove ContextProvider.
+        iamService.updateOpenIDConnectProvider(created.getArn(), null, null, false, true);
+        assertNull(iamService.getOpenIDConnectProvider(created.getArn()).getIdentityCenterInstanceArn());
+        iamService.updateOpenIDConnectProvider(created.getArn(), null, null, true, false);
+        assertNull(iamService.getOpenIDConnectProvider(created.getArn()).getContextProvider());
+
+        // Cannot associate an instance once ContextProvider has been removed.
+        assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                iamService.updateOpenIDConnectProvider(created.getArn(), null, instanceArn, false, false))
+                .getErrorCode());
+
+        // Missing SubjectSourceKey fails with ValidationError and missing-parameter wording.
+        AwsException missingSubject = assertThrows(AwsException.class, () ->
+                iamService.updateOpenIDConnectProvider(created.getArn(),
+                        new ContextProvider(null, "user", null, List.of()), null, false, false));
+        assertEquals("ValidationError", missingSubject.getErrorCode());
+        assertEquals("The request must contain the parameter ContextProvider.SubjectSourceKey.",
+                missingSubject.getMessage());
+
+        // Parseable but malformed SSO instance ARNs (non-empty region/account or bad instance id) are rejected.
+        assertEquals("InvalidInput", assertThrows(AwsException.class, () ->
+                iamService.updateOpenIDConnectProvider(created.getArn(), null,
+                        "arn:aws:sso:us-east-1:123456789012:instance/not-an-instance", false, false))
+                .getErrorCode());
     }
     // =========================================================================
     // Account Aliases

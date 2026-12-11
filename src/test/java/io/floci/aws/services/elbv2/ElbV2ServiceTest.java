@@ -1,14 +1,10 @@
 package io.floci.aws.services.elbv2;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsRegionFacts;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.PersistentStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.cloudformation.provisioners.CfnRollback;
@@ -25,6 +21,9 @@ import io.floci.aws.services.elbv2.model.TargetDescription;
 import io.floci.aws.services.elbv2.model.TargetGroup;
 import io.floci.aws.services.elbv2.model.TargetHealth;
 import io.floci.aws.testing.ThreadStates;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageBackend;
 import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.BeforeEach;
@@ -39,6 +38,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import tools.jackson.core.type.TypeReference;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
@@ -243,6 +243,23 @@ class ElbV2ServiceTest {
                 () -> service.setSubnetsFromRequest(region, single.getLoadBalancerArn(), ALB_SUBNETS));
         assertEquals(List.of("subnet-a"), single.getAvailabilityZones().stream()
                 .map(AvailabilityZone::getSubnetId).toList());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void enablingAccessLogsChecksTheBucketOnlyWhileTheyAreDelivered(boolean delivered) {
+        ElbV2AccessLogs accessLogs = mock(ElbV2AccessLogs.class);
+        service.accessLogs = accessLogs;
+        service.config = albZoneConfig(EmulatorConfig.AlbZoneRule.ALLOW_SINGLE_ZONE, Map.of());
+        when(service.config.services().elbv2().accessLogsEnabled()).thenReturn(delivered);
+        LoadBalancer lb = service.createLoadBalancer(REGION, "access-logs-delivery", "internal", "application",
+                "ipv4", ALB_SUBNETS, List.of(), Map.of());
+
+        service.modifyLoadBalancerAttributes(REGION, lb.getLoadBalancerArn(),
+                Map.of("access_logs.s3.enabled", "true", "access_logs.s3.bucket", "no-such-bucket"));
+
+        verify(accessLogs, times(delivered ? 1 : 0)).requireDeliverable(any());
+        assertEquals("true", lb.getAttributes().get("access_logs.s3.enabled"));
     }
 
     private static EmulatorConfig albZoneConfig(EmulatorConfig.AlbZoneRule global,
@@ -1213,6 +1230,36 @@ class ElbV2ServiceTest {
                 .get(rule.getRuleArn()).containsKey("env"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void restoreRejectsNegativeCeilingBeforeTouchingRuntime(boolean persistedGroup) {
+        SharedStorageFactory storageFactory = new SharedStorageFactory();
+        if (persistedGroup) {
+            ElbV2Service first = serviceWithStorage(storageFactory,
+                    mock(ElbV2DataPlane.class), mock(ElbV2HealthChecker.class));
+            first.createTargetGroup(REGION, "saved-group", "HTTP", "HTTP1", 8080,
+                    "vpc-a", "instance", "HTTP", "traffic-port", true, "/health",
+                    15, 5, 3, 2, "200", "ipv4", Map.of());
+        }
+        ElbV2DataPlane dataPlane = mock(ElbV2DataPlane.class);
+        ElbV2HealthChecker healthChecker = mock(ElbV2HealthChecker.class);
+        ElbV2Service reloaded = serviceWithStorage(storageFactory, dataPlane, healthChecker);
+        EmulatorConfig config = mock(EmulatorConfig.class);
+        EmulatorConfig.ServicesConfig services = mock(EmulatorConfig.ServicesConfig.class);
+        EmulatorConfig.ElbV2ServiceConfig elbv2 = mock(EmulatorConfig.ElbV2ServiceConfig.class);
+        when(config.services()).thenReturn(services);
+        when(services.elbv2()).thenReturn(elbv2);
+        when(elbv2.maxHealthCheckIntervalMillis()).thenReturn(-1L);
+        reloaded.config = config;
+
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                reloaded::restorePersistedRuntime);
+
+        assertEquals("floci.services.elbv2.max-health-check-interval-millis must not be negative",
+                failure.getMessage());
+        verifyNoInteractions(dataPlane, healthChecker);
+    }
+
     @Test
     void initializeStorageDoesNotTouchCollaborators() {
         // #1913: ElbV2DataPlane.binding() calls back into this service, and during @PostConstruct the
@@ -1661,6 +1708,59 @@ class ElbV2ServiceTest {
     }
 
     @ParameterizedTest
+    @ValueSource(ints = {-1, 0, 4, 301, Integer.MAX_VALUE})
+    void createRejectsInvalidHealthIntervalBeforePublishing(int interval) {
+        AwsException error = assertThrows(AwsException.class, () -> service.createTargetGroup(
+                REGION, "invalid-interval", "HTTP", "HTTP1", 80, "vpc-a", "ip",
+                "HTTP", "traffic-port", true, "/", interval, 5, 5, 2, "200", "ipv4", Map.of()));
+        assertEquals("ValidationError", error.getErrorCode());
+        assertTrue(error.getMessage().contains("healthCheckIntervalSeconds"));
+        assertEquals(400, error.getHttpStatus());
+        assertTrue(service.describeTargetGroups(REGION, null, null, null).isEmpty());
+        verifyNoInteractions(healthChecker);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 0, 4, 301, Integer.MAX_VALUE})
+    void modifyRejectsInvalidHealthIntervalBeforeAnyMutation(int interval) {
+        String arn = createTargetGroup("interval-state");
+        TargetGroup group = service.describeTargetGroups(REGION, null, List.of(arn), null).getFirst();
+        clearInvocations(healthChecker, dataPlane);
+
+        AwsException error = assertThrows(AwsException.class, () -> service.modifyTargetGroup(
+                REGION, arn, "HTTPS", "443", false, "/changed", interval, 10, 3, 4, "204"));
+
+        assertEquals("ValidationError", error.getErrorCode());
+        assertTrue(error.getMessage().contains("healthCheckIntervalSeconds"));
+        assertEquals(400, error.getHttpStatus());
+        assertEquals("HTTP", group.getHealthCheckProtocol());
+        assertEquals("traffic-port", group.getHealthCheckPort());
+        assertTrue(group.getHealthCheckEnabled());
+        assertEquals("/v1/ready", group.getHealthCheckPath());
+        assertEquals(30, group.getHealthCheckIntervalSeconds());
+        assertEquals(5, group.getHealthCheckTimeoutSeconds());
+        assertEquals(5, group.getHealthyThresholdCount());
+        assertEquals(2, group.getUnhealthyThresholdCount());
+        assertEquals("200", group.getMatcher());
+        verifyNoInteractions(healthChecker, dataPlane);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {5, 300})
+    void healthIntervalBoundariesAndOmittedUpdateRemainValid(int interval) {
+        TargetGroup group = service.createTargetGroup(REGION, "interval-boundary", "HTTP", "HTTP1", 80,
+                "vpc-a", "ip", "HTTP", "traffic-port", true, "/", interval, 5, 5, 2,
+                "200", "ipv4", Map.of());
+        assertEquals(interval, group.getHealthCheckIntervalSeconds());
+        service.modifyTargetGroup(REGION, group.getTargetGroupArn(), null, null, null,
+                "/changed", null, null, null, null, null);
+        assertEquals(interval, group.getHealthCheckIntervalSeconds());
+        service.modifyTargetGroup(REGION, group.getTargetGroupArn(), null, null, null,
+                null, interval == 5 ? 300 : 5, null, null, null, null);
+        assertEquals(interval == 5 ? 300 : 5, group.getHealthCheckIntervalSeconds());
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {2, 120})
     void healthTimeoutBoundariesAndOmittedUpdateRemainValid(int timeout) {
         TargetGroup group = service.createTargetGroup(REGION, "timeout-boundary", "HTTP", "HTTP1", 80,
@@ -1815,6 +1915,54 @@ class ElbV2ServiceTest {
         assertEquals("HTTPS", storedGroup(arn).getHealthCheckProtocol());
         assertEquals("/live", storedGroup(arn).getHealthCheckPath());
         assertEquals("204", storedGroup(arn).getMatcher());
+    }
+
+    @Test
+    void restoreReplaysIntervalSavedBeforeRangeWasValidated() {
+        String arn = healthCheckedGroup("legacy-interval", "HTTP", "instance", "HTTP", "/", "200").getTargetGroupArn();
+        TargetGroup saved = new TargetGroup();
+        saved.setHealthCheckProtocol("HTTP");
+        saved.setHealthCheckPort("traffic-port");
+        saved.setHealthCheckEnabled(true);
+        saved.setHealthCheckPath("/");
+        saved.setHealthCheckIntervalSeconds(1);
+        saved.setHealthCheckTimeoutSeconds(6);
+        saved.setHealthyThresholdCount(3);
+        saved.setUnhealthyThresholdCount(4);
+        saved.setMatcher("200");
+
+        service.restoreHealthCheck(REGION, arn, saved);
+
+        assertEquals(1, storedGroup(arn).getHealthCheckIntervalSeconds());
+    }
+
+    @Test
+    void restorePreservesGrpcCodesFromOlderCloudFormationSnapshots() {
+        TargetGroup group = service.createTargetGroup(REGION, "grpc-rollback", "HTTP", "GRPC", 50051,
+                "vpc-local", "ip", null, null, null, "/grpc.health.v1.Health/Check",
+                null, null, null, null, null, null, Map.of());
+        String arn = group.getTargetGroupArn();
+        service.modifyTargetGroup(REGION, arn, null, null, null, null, null, null, null, null, null, "5,7");
+        assertEquals("5,7", ElbV2Service.effectiveGrpcMatcher(storedGroup(arn)));
+
+        TargetGroup saved = new TargetGroup();
+        saved.setHealthCheckProtocol("HTTP");
+        saved.setHealthCheckPath("/grpc.health.v1.Health/Check");
+        saved.setMatcher("0-2");
+        service.restoreHealthCheck(REGION, arn, saved);
+        assertEquals("0-2", ElbV2Service.effectiveGrpcMatcher(storedGroup(arn)));
+    }
+
+    @Test
+    void modifyStillRejectsIntervalBelowRangeWhenRestoreWouldAccept() {
+        String arn = healthCheckedGroup("strict-interval", "HTTP", "instance", "HTTP", "/", "200").getTargetGroupArn();
+        Integer before = storedGroup(arn).getHealthCheckIntervalSeconds();
+
+        AwsException error = assertThrows(AwsException.class,
+                () -> service.modifyTargetGroup(REGION, arn, null, null, null, null, 1, null, null, null, null));
+
+        assertEquals("ValidationError", error.getErrorCode());
+        assertEquals(before, storedGroup(arn).getHealthCheckIntervalSeconds());
     }
 
     private TargetGroup healthCheckedGroup(String name, String protocol, String targetType,
