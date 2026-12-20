@@ -1,8 +1,8 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.cloudmap.CloudMapService;
@@ -11,6 +11,8 @@ import io.floci.aws.services.cloudmap.model.Operation;
 import io.floci.aws.services.cloudmap.model.Service;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -55,7 +57,7 @@ class CloudMapCfnProvisionerTest {
 
     private final CloudMapService cloudMap = mock(CloudMapService.class);
     private final CloudMapCfnProvisioner provisioner = new CloudMapCfnProvisioner(cloudMap);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     @Test
     void namespaceCreatePublishesIdArnAndHostedZoneId() throws Exception {
@@ -203,7 +205,7 @@ class CloudMapCfnProvisionerTest {
                 {"Name": "main", "NamespaceId": "ns-1"}"""), ctx(null));
         stubServiceCreate("srv-2", SRV2_ARN);
 
-        provisioner.provision(r, props("""
+        r = ProvisionContexts.provisionUpdate(provisioner, r, props("""
                 {"Name": "main2", "NamespaceId": "ns-1"}"""), ctx("srv-1"));
 
         verify(cloudMap, times(2)).createService(any(), any(), any(), any(), any(), any(), any(), any(),
@@ -223,7 +225,7 @@ class CloudMapCfnProvisionerTest {
                 {"Name": "main", "NamespaceId": "ns-1"}"""), ctx(null));
         String createdRecord = r.getAttributes().get("__FlociCreateOnly");
         stubServiceCreate("srv-2", SRV2_ARN);
-        provisioner.provision(r, props("""
+        r = ProvisionContexts.provisionUpdate(provisioner, r, props("""
                 {"Name": "main2", "NamespaceId": "ns-1"}"""), ctx("srv-1"));
 
         assertTrue(provisioner.rollbackUpdate(r));
@@ -233,7 +235,7 @@ class CloudMapCfnProvisionerTest {
         assertEquals(createdRecord, r.getAttributes().get("__FlociCreateOnly"));
         assertFalse(r.getAttributes().containsKey("__FlociCreateOnlyPrior"));
 
-        provisioner.provision(r, props("""
+        r = ProvisionContexts.provisionUpdate(provisioner, r, props("""
                 {"Name": "main2", "NamespaceId": "ns-1"}"""), ctx("srv-1"));
 
         verify(cloudMap, times(2)).createService(eq("main2"), any(), any(), any(), any(), any(), any(), any(),
@@ -372,7 +374,7 @@ class CloudMapCfnProvisionerTest {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null ? null : node.asText();
+            return node == null ? null : JsonNodes.asText(node);
         });
         // The engine rebuilds plain objects, and a Ref to a Number parameter resolves to text such as
         // "60", which the templates above write literally.

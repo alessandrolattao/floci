@@ -1,7 +1,6 @@
 package io.floci.aws.services.apigatewayv2;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.quarkus.test.common.http.TestHTTPResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
@@ -9,6 +8,8 @@ import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -32,7 +33,7 @@ class WebSocketLambdaAuthorizerTest {
     @TestHTTPResource("/")
     URI baseUri;
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private static String wsApiId;
     private static String allowAuthFnName = "ws-auth-allow-fn";
@@ -400,6 +401,13 @@ class WebSocketLambdaAuthorizerTest {
             JsonNode requestContext = event.get("requestContext");
             assertNotNull(requestContext, "Event should have requestContext");
 
+            // A message event carries what the $connect authorizer returned, each context value as a string
+            JsonNode authorizer = requestContext.path("authorizer");
+            assertEquals("user456", authorizer.path("principalId").asString());
+            assertEquals("admin", authorizer.path("role").asString());
+            assertEquals("42", authorizer.path("score").asString());
+            assertFalse(authorizer.has("integrationLatency"));
+
             ws.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
             Thread.sleep(500);
         } finally {
@@ -493,13 +501,13 @@ class WebSocketLambdaAuthorizerTest {
 
             JsonNode authResponse = MAPPER.readTree(invokeResponse);
             assertNotNull(authResponse.get("context"), "Authorizer should return context");
-            String authEventStr = authResponse.get("context").get("authorizerEvent").asText();
+            String authEventStr = authResponse.get("context").get("authorizerEvent").asString();
             JsonNode authEvent = MAPPER.readTree(authEventStr);
 
-            assertEquals("REQUEST", authEvent.get("type").asText(),
+            assertEquals("REQUEST", authEvent.get("type").asString(),
                     "Authorizer event type should be REQUEST");
             assertNotNull(authEvent.get("methodArn"), "Authorizer event should have methodArn");
-            assertTrue(authEvent.get("methodArn").asText().contains("$connect"),
+            assertTrue(authEvent.get("methodArn").asString().contains("$connect"),
                     "methodArn should contain $connect");
 
             ws2.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();

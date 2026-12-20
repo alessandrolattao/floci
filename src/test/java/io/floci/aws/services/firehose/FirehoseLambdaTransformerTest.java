@@ -1,8 +1,7 @@
 package io.floci.aws.services.firehose;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.firehose.model.DeliveryStreamDescription;
 import io.floci.aws.services.firehose.model.DeliveryStreamDescription.ProcessingConfiguration;
@@ -17,6 +16,8 @@ import io.floci.aws.services.s3.S3Service;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -58,7 +59,7 @@ class FirehoseLambdaTransformerTest {
     private LambdaService lambdaService;
     private S3Service s3Service;
     private FirehoseLambdaTransformer transformer;
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private JsonNode invocationEvent;
 
     @BeforeEach
@@ -133,7 +134,7 @@ class FirehoseLambdaTransformerTest {
         when(lambdaService.invokeArn(anyString(), any(), any())).thenAnswer(invocation -> {
             invocationEvent = mapper.readTree((byte[]) invocation.getArgument(1));
             List<String> recordIds = new ArrayList<>();
-            invocationEvent.get("records").forEach(node -> recordIds.add(node.get("recordId").asText()));
+            invocationEvent.get("records").forEach(node -> recordIds.add(node.get("recordId").asString()));
             InvokeResult result = new InvokeResult();
             result.setStatusCode(200);
             result.setPayload(responder.apply(recordIds).getBytes(StandardCharsets.UTF_8));
@@ -175,6 +176,31 @@ class FirehoseLambdaTransformerTest {
 
     private FirehoseLambdaTransformer.Outcome transform(DeliveryStreamDescription stream, byte[]... records) {
         return transformer.transform(stream, BUCKET, List.of(records), DELIVERY_TIME);
+    }
+
+    // ── partition keys ───────────────────────────────────────────────────────
+
+    @Test
+    void partitionKeysStayWithTheirRecordsAcrossDroppedAndFailedOnes() {
+        replyWith(ids -> records(
+                okWithKeys(ids.get(0), "a", "{\"tenant\":\"t1\"}"),
+                outcome(ids.get(1), "Dropped"),
+                outcome(ids.get(2), "ProcessingFailed"),
+                okWithKeys(ids.get(3), "d", "{\"tenant\":\"t2\",\"ignored\":7}"),
+                ok(ids.get(4), "e")));
+
+        FirehoseLambdaTransformer.Outcome outcome = transform(stream(lambdaProcessor()),
+                record("1"), record("2"), record("3"), record("4"), record("5"));
+
+        assertEquals(List.of("a", "d", "e"), delivered(outcome));
+        assertEquals(List.of(Map.of("tenant", "t1"), Map.of("tenant", "t2"), Map.of()), outcome.partitionKeys());
+        assertEquals(1, outcome.droppedRecords());
+        assertEquals(1, outcome.failedRecords());
+    }
+
+    private static String okWithKeys(String recordId, String data, String partitionKeys) {
+        return "{\"recordId\":\"" + recordId + "\",\"result\":\"Ok\",\"data\":\"" + encode(data)
+                + "\",\"metadata\":{\"partitionKeys\":" + partitionKeys + "}}";
     }
 
     // ── pass-through ─────────────────────────────────────────────────────────
@@ -274,18 +300,18 @@ class FirehoseLambdaTransformerTest {
         assertEquals(List.of("invocationId", "deliveryStreamArn", "region", "records"),
                 fieldNames(invocationEvent));
         assertEquals("arn:aws:firehose:us-west-2:000000000000:deliverystream/stream",
-                invocationEvent.get("deliveryStreamArn").asText());
-        assertEquals("us-west-2", invocationEvent.get("region").asText());
+                invocationEvent.get("deliveryStreamArn").asString());
+        assertEquals("us-west-2", invocationEvent.get("region").asString());
         JsonNode record = invocationEvent.get("records").get(0);
         assertEquals(List.of("recordId", "approximateArrivalTimestamp", "data"), fieldNames(record));
         assertEquals(DELIVERY_TIME.toEpochMilli(), record.get("approximateArrivalTimestamp").asLong());
-        assertEquals(encode("original"), record.get("data").asText());
+        assertEquals(encode("original"), record.get("data").asString());
         verify(lambdaService).invokeArn(eq(FUNCTION_ARN), any(), eq(InvocationType.RequestResponse));
     }
 
     private static List<String> fieldNames(JsonNode node) {
         List<String> names = new ArrayList<>();
-        node.fieldNames().forEachRemaining(names::add);
+        node.propertyNames().iterator().forEachRemaining(names::add);
         return names;
     }
 
@@ -338,9 +364,9 @@ class FirehoseLambdaTransformerTest {
         assertEquals(List.of("kept"), delivered(outcome));
         assertEquals(1, outcome.failedRecords());
         JsonNode line = errorLines().get(0);
-        assertEquals("Lambda.ProcessingFailedStatus", line.get("errorCode").asText());
-        assertEquals("ProcessingFailed status set for record", line.get("errorMessage").asText());
-        assertEquals(encode("a"), line.get("rawData").asText());
+        assertEquals("Lambda.ProcessingFailedStatus", line.get("errorCode").asString());
+        assertEquals("ProcessingFailed status set for record", line.get("errorMessage").asString());
+        assertEquals(encode("a"), line.get("rawData").asString());
     }
 
     @Test
@@ -350,8 +376,8 @@ class FirehoseLambdaTransformerTest {
         transform(stream(lambdaProcessor()), record("a"), record("b"));
 
         JsonNode line = errorLines().get(0);
-        assertEquals("Lambda.MissingRecordId", line.get("errorCode").asText());
-        assertEquals(encode("b"), line.get("rawData").asText());
+        assertEquals("Lambda.MissingRecordId", line.get("errorCode").asString());
+        assertEquals(encode("b"), line.get("rawData").asString());
     }
 
     @Test
@@ -362,7 +388,7 @@ class FirehoseLambdaTransformerTest {
                 transform(stream(lambdaProcessor()), record("a"), record("b"));
 
         assertEquals(List.of("two"), delivered(outcome));
-        assertEquals("Lambda.DuplicatedRecordId", errorLines().get(0).get("errorCode").asText());
+        assertEquals("Lambda.DuplicatedRecordId", errorLines().get(0).get("errorCode").asString());
     }
 
     @Test
@@ -382,8 +408,8 @@ class FirehoseLambdaTransformerTest {
         transform(stream(lambdaProcessor()), record("a"));
 
         JsonNode line = errorLines().get(0);
-        assertEquals("Lambda.InvalidReturnFormat", line.get("errorCode").asText());
-        assertTrue(line.get("errorMessage").asText().startsWith("The data field cannot be null"));
+        assertEquals("Lambda.InvalidReturnFormat", line.get("errorCode").asString());
+        assertTrue(line.get("errorMessage").asString().startsWith("The data field cannot be null"));
     }
 
     /**
@@ -402,9 +428,9 @@ class FirehoseLambdaTransformerTest {
         assertEquals(List.of("kept"), delivered(outcome));
         assertEquals(1, outcome.failedRecords());
         JsonNode line = errorLines().get(0);
-        assertEquals("Lambda.InvalidReturnFormat", line.get("errorCode").asText());
-        assertTrue(line.get("errorMessage").asText().startsWith("The data field must be base64 encoded"));
-        assertEquals(encode("a"), line.get("rawData").asText());
+        assertEquals("Lambda.InvalidReturnFormat", line.get("errorCode").asString());
+        assertTrue(line.get("errorMessage").asString().startsWith("The data field must be base64 encoded"));
+        assertEquals(encode("a"), line.get("rawData").asString());
     }
 
     @Test
@@ -413,7 +439,7 @@ class FirehoseLambdaTransformerTest {
 
         transform(stream(lambdaProcessor()), record("a"));
 
-        assertEquals("Lambda.InvalidReturnFormat", errorLines().get(0).get("errorCode").asText());
+        assertEquals("Lambda.InvalidReturnFormat", errorLines().get(0).get("errorCode").asString());
     }
 
     // ── failures of the invocation itself ────────────────────────────────────
@@ -432,7 +458,7 @@ class FirehoseLambdaTransformerTest {
         assertEquals(2, outcome.failedRecords());
         verify(lambdaService, times(3)).invokeArn(anyString(), any(), any());
         JsonNode line = errorLines().get(0);
-        assertEquals("Lambda.FunctionError", line.get("errorCode").asText());
+        assertEquals("Lambda.FunctionError", line.get("errorCode").asString());
         assertEquals(3, line.get("attemptsMade").asInt());
     }
 
@@ -444,7 +470,7 @@ class FirehoseLambdaTransformerTest {
         transform(stream(lambdaProcessor("NumberOfRetries", "1")), record("a"));
 
         verify(lambdaService, times(2)).invokeArn(anyString(), any(), any());
-        assertEquals("Lambda.FunctionError", errorLines().get(0).get("errorCode").asText());
+        assertEquals("Lambda.FunctionError", errorLines().get(0).get("errorCode").asString());
     }
 
     @Test
@@ -455,7 +481,7 @@ class FirehoseLambdaTransformerTest {
 
         verify(lambdaService, times(1)).invokeArn(anyString(), any(), any());
         JsonNode line = errorLines().get(0);
-        assertEquals("Lambda.MissingRecordId", line.get("errorCode").asText());
+        assertEquals("Lambda.MissingRecordId", line.get("errorCode").asString());
         assertEquals(1, line.get("attemptsMade").asInt());
     }
 
@@ -466,7 +492,7 @@ class FirehoseLambdaTransformerTest {
         transform(stream(lambdaProcessor()), record("a"));
 
         verify(lambdaService, times(1)).invokeArn(anyString(), any(), any());
-        assertEquals("Lambda.MissingRecordId", errorLines().get(0).get("errorCode").asText());
+        assertEquals("Lambda.MissingRecordId", errorLines().get(0).get("errorCode").asString());
     }
 
     @Test
@@ -533,7 +559,7 @@ class FirehoseLambdaTransformerTest {
         assertEquals(List.of("rawData", "errorCode", "errorMessage", "attemptsMade",
                         "arrivalTimestamp", "attemptEndingTimestamp", "lambdaARN"),
                 fieldNames(line));
-        assertEquals(FUNCTION_ARN, line.get("lambdaARN").asText());
+        assertEquals(FUNCTION_ARN, line.get("lambdaARN").asString());
         assertEquals(DELIVERY_TIME.toEpochMilli(), line.get("arrivalTimestamp").asLong());
         assertEquals(DELIVERY_TIME.toEpochMilli(), line.get("attemptEndingTimestamp").asLong());
     }
@@ -548,8 +574,8 @@ class FirehoseLambdaTransformerTest {
         assertEquals(2, outcome.failedRecords());
         List<JsonNode> lines = errorLines();
         assertEquals(2, lines.size());
-        assertEquals(encode("a"), lines.get(0).get("rawData").asText());
-        assertEquals(encode("b"), lines.get(1).get("rawData").asText());
+        assertEquals(encode("a"), lines.get(0).get("rawData").asString());
+        assertEquals(encode("b"), lines.get(1).get("rawData").asString());
     }
 
     @Test

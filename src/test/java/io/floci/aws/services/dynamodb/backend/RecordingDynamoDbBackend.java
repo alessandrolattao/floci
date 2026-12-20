@@ -1,6 +1,5 @@
 package io.floci.aws.services.dynamodb.backend;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.services.dynamodb.backend.DynamoDbOperations.Scope;
 import io.floci.aws.services.dynamodb.model.AttributeDefinition;
@@ -8,6 +7,7 @@ import io.floci.aws.services.dynamodb.model.GlobalSecondaryIndex;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
 import io.floci.aws.services.dynamodb.model.LocalSecondaryIndex;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Instant;
 import java.util.List;
@@ -112,6 +112,11 @@ public final class RecordingDynamoDbBackend implements DynamoDbItemAccess, Dynam
     }
 
     @Override
+    public TableDefinition setDeletionProtection(Scope scope, String tableName, boolean enabled) {
+        return record("setDeletionProtection", scope);
+    }
+
+    @Override
     public TableDefinition createOnDemandTable(Scope scope, String tableName, List<KeySchemaElement> keySchema,
                                                List<AttributeDefinition> attributeDefinitions,
                                                List<GlobalSecondaryIndex> globalSecondaryIndexes,
@@ -170,6 +175,22 @@ public final class RecordingDynamoDbBackend implements DynamoDbItemAccess, Dynam
     @Override
     public void updateTimeToLive(Scope scope, String tableName, String attributeName, boolean enabled) {
         record("updateTimeToLive", scope);
+    }
+
+    @Override
+    public Optional<String> resourcePolicy(Scope scope, String tableName) {
+        record("resourcePolicy", scope);
+        return Optional.empty();
+    }
+
+    @Override
+    public void putResourcePolicy(Scope scope, String tableName, String policy) {
+        record("putResourcePolicy", scope);
+    }
+
+    @Override
+    public void deleteResourcePolicy(Scope scope, String tableName) {
+        record("deleteResourcePolicy", scope);
     }
 
     @Override

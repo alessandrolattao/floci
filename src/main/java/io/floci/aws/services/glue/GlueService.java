@@ -1,21 +1,17 @@
 package io.floci.aws.services.glue;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.Base64Url;
 import io.floci.aws.core.common.Digests;
 import io.floci.aws.core.common.EpochSeconds;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.storage.RegionScopedStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.core.storage.StorageOperations;
 import io.floci.aws.services.glue.model.Classifier;
@@ -53,10 +49,15 @@ import io.floci.aws.services.glue.schemaregistry.model.SchemaId;
 import io.floci.aws.services.glue.schemaregistry.model.SchemaVersion;
 import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.resourcegroupstagging.ResourceGroupsTaggingService;
+import io.floci.core.storage.StorageBackend;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -163,7 +164,10 @@ public class GlueService {
     // The catalog holds one resource policy and one security configuration; both stores are
     // account-scoped by StorageFactory, so a fixed key is the whole address.
     private static final String CATALOG_KEY = "catalog";
-    private static final ObjectMapper POLICY_JSON = new ObjectMapper();
+    /** The ARN resources below the catalog that AWS counts as Data Catalog resources. */
+    private static final List<String> DATA_CATALOG_PREFIXES =
+            List.of("catalog/", "database/", "table/", "userDefinedFunction/", "connection/");
+    private static final ObjectMapper JSON = JacksonConfig.jsonMapper();
     private static final Set<String> POLICY_EXISTS_CONDITIONS = Set.of("MUST_EXIST", "NOT_EXIST", "NONE");
     private static final Set<String> ENABLE_HYBRID_VALUES = Set.of("TRUE", "FALSE");
     private static final Set<String> CATALOG_ENCRYPTION_MODES = Set.of(
@@ -216,6 +220,7 @@ public class GlueService {
     private final StorageBackend<String, Trigger> triggerStore;
     private final StorageBackend<String, Workflow> workflowStore;
     private final GlueSchemaRegistryService schemaRegistryService;
+    private final GlueCustomEntityService customEntities;
     private final RegionResolver regionResolver;
     private final ResourceGroupsTaggingService resourceGroupsTaggingService;
     private final KmsService kmsService;
@@ -263,6 +268,7 @@ public class GlueService {
         this.workflowStore = new RegionScopedStorage<>(storageFactory, regionResolver,
                 "glue", "workflows.json", new TypeReference<>() {});
         this.schemaRegistryService = schemaRegistryService;
+        this.customEntities = new GlueCustomEntityService(storageFactory, regionResolver, JSON, resourceGroupsTaggingService);
         this.regionResolver = regionResolver;
         this.resourceGroupsTaggingService = resourceGroupsTaggingService;
         this.kmsService = kmsService;
@@ -287,6 +293,7 @@ public class GlueService {
                 StorageBackend<String, Trigger> triggerStore,
                 StorageBackend<String, Workflow> workflowStore,
                 GlueSchemaRegistryService schemaRegistryService,
+                GlueCustomEntityService customEntities,
                 RegionResolver regionResolver,
                 ResourceGroupsTaggingService resourceGroupsTaggingService,
                 KmsService kmsService) {
@@ -309,9 +316,14 @@ public class GlueService {
         this.triggerStore = triggerStore;
         this.workflowStore = workflowStore;
         this.schemaRegistryService = schemaRegistryService;
+        this.customEntities = customEntities;
         this.regionResolver = regionResolver;
         this.resourceGroupsTaggingService = resourceGroupsTaggingService;
         this.kmsService = kmsService;
+    }
+
+    GlueCustomEntityService customEntities() {
+        return customEntities;
     }
 
     public SecurityConfiguration createSecurityConfiguration(String name, JsonNode encryptionConfiguration,
@@ -336,16 +348,14 @@ public class GlueService {
     public SecurityConfiguration getSecurityConfiguration(String name, String region) {
         validateSecurityConfigurationName(name);
         return securityConfigurationStore.get(securityConfigurationKey(region, name))
-                .orElseThrow(() -> new AwsException("EntityNotFoundException",
-                        "Security configuration not found: " + name, 400));
+                .orElseThrow(GlueErrors::securityConfigurationNotFound);
     }
 
     public void deleteSecurityConfiguration(String name, String region) {
         validateSecurityConfigurationName(name);
         String key = securityConfigurationKey(region, name);
         if (securityConfigurationStore.get(key).isEmpty()) {
-            throw new AwsException("EntityNotFoundException",
-                    "Security configuration not found: " + name, 400);
+            throw GlueErrors.securityConfigurationNotFound();
         }
         securityConfigurationStore.delete(key);
     }
@@ -384,7 +394,7 @@ public class GlueService {
     public synchronized void createDatabase(Database database, Map<String, String> tags, String region) {
         String databaseName = normalizeName(database.getName());
         if (databaseStore.get(databaseName).isPresent()) {
-            throw new AwsException("AlreadyExistsException", "Database already exists: " + database.getName(), 400);
+            throw GlueErrors.databaseAlreadyExists();
         }
         database.setName(databaseName);
         database.setCatalogId(regionResolver.getAccountId());
@@ -397,7 +407,7 @@ public class GlueService {
 
     public Database getDatabase(String name) {
         Database database = databaseStore.get(normalizeName(name))
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Database not found: " + name, 400));
+                .orElseThrow(() -> GlueErrors.databaseNotFound(name));
         backfillCatalogId(database);
         return database;
     }
@@ -470,7 +480,7 @@ public class GlueService {
         Database database = getDatabase(databaseName);
         String key = tableKey(databaseName, table.getName());
         if (tableStore.get(key).isPresent()) {
-            throw new AwsException("AlreadyExistsException", "Table already exists: " + table.getName(), 400);
+            throw GlueErrors.tableAlreadyExists();
         }
         validateSchemaReference(table);
         table.setName(normalizeName(table.getName()));
@@ -483,9 +493,18 @@ public class GlueService {
         LOG.infov("Created Glue Table: {0}.{1}", databaseName, table.getName());
     }
 
+    /** A missing table, named, as the operations that resolve a table internally word it ("Table T not found."). */
     public Table getTable(String databaseName, String tableName) {
-        Table table = tableStore.get(tableKey(databaseName, tableName))
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Table not found: " + databaseName + "." + tableName, 400));
+        return getTableOrElse(databaseName, tableName, () -> GlueErrors.tableNotFound(tableName));
+    }
+
+    /** As {@link #getTable}, but a miss is GetTable's constant "Entity Not Found", which the table-version and statistics operations share. */
+    Table getTableEntity(String databaseName, String tableName) {
+        return getTableOrElse(databaseName, tableName, GlueErrors::tableEntityNotFound);
+    }
+
+    private Table getTableOrElse(String databaseName, String tableName, Supplier<AwsException> miss) {
+        Table table = tableStore.get(tableKey(databaseName, tableName)).orElseThrow(miss);
         return withResolvedSchemaReference(table);
     }
 
@@ -500,9 +519,23 @@ public class GlueService {
     }
 
     public Page<Table> getTables(String databaseName, Integer maxResults, String nextToken) {
+        return getTables(databaseName, null, maxResults, nextToken);
+    }
+
+    public Page<Table> getTables(String databaseName, String expression, Integer maxResults, String nextToken) {
+        getDatabase(databaseName);
+        GlueTableExpression filter = GlueTableExpression.compile(expression);
         String prefix = normalizeName(databaseName) + ":";
-        Page<Table> page = paginate(() -> tableStore.scan(key -> key.startsWith(prefix)),
-                maxResults, nextToken, 100, Table::getName, "glue-tables:" + prefix);
+        String namespace = filter == null
+                ? "glue-tables:" + prefix
+                : "glue-tables-expr:" + prefix + filter.tokenScope();
+        Page<Table> page = paginate(() -> {
+            List<Table> tables = tableStore.scan(key -> key.startsWith(prefix));
+            if (filter == null) {
+                return tables;
+            }
+            return tables.stream().filter(table -> filter.matches(table.getName())).toList();
+        }, maxResults, nextToken, 100, Table::getName, namespace);
         return new Page<>(page.items().stream().map(this::withResolvedSchemaReference).toList(), page.nextToken());
     }
 
@@ -515,9 +548,15 @@ public class GlueService {
      */
     public Page<Table> searchTables(String searchText, List<SearchFilter> filters,
                                     List<SearchSort> sortCriteria, Integer maxResults, String nextToken) {
+        List<Table> tables = tableStore.scan(k -> true).stream()
+                .map(this::withResolvedSchemaReference).toList();
+        return searchTables(tables, searchText, filters, sortCriteria, maxResults, nextToken);
+    }
+
+    static Page<Table> searchTables(List<Table> tables, String searchText, List<SearchFilter> filters,
+                                    List<SearchSort> sortCriteria, Integer maxResults, String nextToken) {
         List<Table> matches = new ArrayList<>();
-        for (Table stored : tableStore.scan(k -> true)) {
-            Table table = withResolvedSchemaReference(stored);
+        for (Table table : tables) {
             if (matchesSearchText(table, searchText) && matchesFilters(table, filters)) {
                 matches.add(table);
             }
@@ -665,8 +704,7 @@ public class GlueService {
     }
 
     private static Comparator<Table> searchComparator(List<SearchSort> sortCriteria) {
-        Comparator<Table> byName = Comparator.comparing(Table::getDatabaseName, Comparator.nullsLast(String::compareTo))
-                .thenComparing(Table::getName, Comparator.nullsLast(String::compareTo));
+        Comparator<Table> byName = defaultSearchOrder(Table::getDatabaseName, Table::getName);
         if (sortCriteria == null || sortCriteria.isEmpty()) {
             return byName;
         }
@@ -681,6 +719,11 @@ public class GlueService {
             result = result == null ? next : result.thenComparing(next);
         }
         return result.thenComparing(byName);
+    }
+
+    static <T> Comparator<T> defaultSearchOrder(Function<T, String> databaseName, Function<T, String> tableName) {
+        return Comparator.comparing(databaseName, Comparator.nullsLast(String::compareTo))
+                .thenComparing(tableName, Comparator.nullsLast(String::compareTo));
     }
 
     private static Comparator<Table> sortField(String fieldName) {
@@ -703,8 +746,7 @@ public class GlueService {
         Database database = getDatabase(databaseName);
         String key = tableKey(databaseName, table.getName());
         Table existing = tableStore.get(key)
-                .orElseThrow(() -> new AwsException("EntityNotFoundException",
-                        "Table not found: " + databaseName + "." + table.getName(), 400));
+                .orElseThrow(() -> GlueErrors.tableNotFound(table.getName()));
         if (versionId != null && !versionId.equals(existing.getVersionId())) {
             throw new AwsException("ConcurrentModificationException",
                     "Update table failed due to concurrent modifications.", 400);
@@ -724,7 +766,7 @@ public class GlueService {
     }
 
     public List<Map<String, Object>> getTableVersions(String databaseName, String tableName) {
-        Table current = getTable(databaseName, tableName);
+        Table current = getTableEntity(databaseName, tableName);
         String prefix = tableKey(databaseName, tableName) + ":";
         List<Table> versions = new ArrayList<>();
         versions.add(current);
@@ -747,7 +789,7 @@ public class GlueService {
 
     /** One archived version, or the current table when no VersionId is given, as AWS answers. */
     public Map<String, Object> getTableVersion(String databaseName, String tableName, String versionId) {
-        Table current = getTable(databaseName, tableName);
+        Table current = getTableEntity(databaseName, tableName);
         Table version;
         if (versionId == null || versionId.isBlank() || versionId.equals(current.getVersionId())) {
             version = current;
@@ -755,7 +797,7 @@ public class GlueService {
             requireIntegerVersionId(versionId);
             version = tableVersionStore.get(tableVersionKey(databaseName, tableName, versionId))
                     .map(this::withResolvedSchemaReference)
-                    .orElseThrow(() -> new AwsException("EntityNotFoundException", "Version not found.", 400));
+                    .orElseThrow(() -> GlueErrors.tableVersionMiss(current.getVersionId(), versionId));
         }
         return Map.of("Table", withReadDefaults(version), "VersionId", version.getVersionId());
     }
@@ -765,16 +807,14 @@ public class GlueService {
      * the way to drop it), so it is refused rather than silently kept.
      */
     public synchronized void deleteTableVersion(String databaseName, String tableName, String versionId) {
-        Table current = getTable(databaseName, tableName);
+        Table current = getTableEntity(databaseName, tableName);
         requireIntegerVersionId(versionId);
         if (versionId.equals(current.getVersionId())) {
-            throw new AwsException("InvalidInputException",
-                    "Cannot delete the latest version " + versionId + " of table " + tableName
-                    + "; delete the table instead.", 400);
+            throw GlueErrors.cannotDeleteLatestVersion();
         }
         String key = tableVersionKey(databaseName, tableName, versionId);
         if (tableVersionStore.get(key).isEmpty()) {
-            throw new AwsException("EntityNotFoundException", "Version not found.", 400);
+            throw GlueErrors.tableVersionMiss(current.getVersionId(), versionId);
         }
         tableVersionStore.delete(key);
         LOG.infov("Deleted Glue Table version: {0}.{1} v{2}", databaseName, tableName, versionId);
@@ -782,7 +822,7 @@ public class GlueService {
 
     public synchronized List<TableVersionError> batchDeleteTableVersions(
             String databaseName, String tableName, List<String> versionIds) {
-        Table current = getTable(databaseName, tableName);
+        Table current = getTableEntity(databaseName, tableName);
         if (versionIds.size() > 100) {
             throw new AwsException("InvalidInputException",
                     "VersionIds must contain at most 100 versions.", 400);
@@ -863,7 +903,7 @@ public class GlueService {
             String databaseName,
             String tableName,
             List<Map<String, Object>> columnStatistics) {
-        Table table = getTable(databaseName, tableName);
+        Table table = getTableEntity(databaseName, tableName);
         for (Map<String, Object> statistics : columnStatistics) {
             String columnNameString = requireColumnStatisticsString(statistics, COLUMN_NAME);
             requireColumnStatisticsString(statistics, COLUMN_TYPE);
@@ -879,7 +919,7 @@ public class GlueService {
             String databaseName,
             String tableName,
             List<String> columnNames) {
-        Table table = getTable(databaseName, tableName);
+        Table table = getTableEntity(databaseName, tableName);
         List<Map<String, Object>> columnStatistics = new ArrayList<>();
         List<ColumnError> errors = new ArrayList<>();
         for (String columnName : columnNames) {
@@ -898,7 +938,7 @@ public class GlueService {
     }
 
     public void deleteColumnStatisticsForTable(String databaseName, String tableName, String columnName) {
-        getTable(databaseName, tableName);
+        getTableEntity(databaseName, tableName);
         columnStatisticsStore.delete(columnStatisticsKey(databaseName, tableName, columnName));
     }
 
@@ -949,7 +989,7 @@ public class GlueService {
     public Partition getPartition(String databaseName, String tableName, List<String> partitionValues) {
         getTable(databaseName, tableName);
         return partitionStore.get(partitionKey(databaseName, tableName, partitionValues))
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Cannot find partition.", 400));
+                .orElseThrow(GlueErrors::partitionNotFound);
     }
 
     public List<Partition> batchGetPartitions(String databaseName, String tableName, List<List<String>> partitionValues) {
@@ -982,7 +1022,7 @@ public class GlueService {
                         entry.partitionValueList(),
                         new ErrorDetail(
                                 "EntityNotFoundException",
-                                "Partition [" + String.join(", ", entry.partitionValueList()) + "] not found")));
+                                GlueErrors.partitionNotFoundMessage(entry.partitionValueList()))));
                 continue;
             }
 
@@ -1267,7 +1307,7 @@ public class GlueService {
         Table table = getTable(databaseName, tableName);
         String key = partitionKey(databaseName, tableName, partitionValues);
         Partition existing = partitionStore.get(key)
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Partition not found.", 400));
+                .orElseThrow(() -> GlueErrors.partitionNotFound(partitionValues));
         putUpdatedPartition(table, key, existing, partition);
     }
 
@@ -2097,9 +2137,12 @@ public class GlueService {
     }
 
     public Job getJob(String name) {
+        return findJob(name).orElseThrow(GlueErrors::jobNotFound);
+    }
+
+    Optional<Job> findJob(String name) {
         validateRequired(name, "JobName");
-        return jobStore.get(name)
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Job " + name + " not found.", 400));
+        return jobStore.get(name);
     }
 
     public List<Job> getJobs() {
@@ -2157,8 +2200,7 @@ public class GlueService {
         validateRequired(update, "JobUpdate");
         // Jobs and crawlers skip normalizeName because AWS preserves their case
         String normalizedName = name;
-        Job existing = jobStore.get(normalizedName)
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Job " + name + " not found.", 400));
+        Job existing = jobStore.get(normalizedName).orElseThrow(GlueErrors::jobNotFound);
 
         // UpdateJob replaces unspecified configuration with nulls (full replacement) rather than merging.
         // This is deliberate and matches AWS behavior. We only copy fields that the user cannot specify.
@@ -2226,8 +2268,7 @@ public class GlueService {
     public Classifier getClassifier(String name) {
         validateClassifierName(name);
         return classifierStore.get(name)
-                .orElseThrow(() -> new AwsException(
-                        "EntityNotFoundException", "Classifier " + name + " not found.", 400));
+                .orElseThrow(() -> GlueErrors.classifierNotFound(name));
     }
 
     public Page<Classifier> getClassifiers(Integer maxResults, String nextToken) {
@@ -2263,7 +2304,7 @@ public class GlueService {
     public void deleteClassifier(String name) {
         validateClassifierName(name);
         if (classifierStore.get(name).isEmpty()) {
-            throw new AwsException("EntityNotFoundException", "Classifier " + name + " not found.", 400);
+            throw GlueErrors.classifierNotFoundForDelete(name, regionResolver.getAccountId());
         }
         classifierStore.delete(name);
         LOG.infov("Deleted Glue Classifier: {0}", name);
@@ -2384,7 +2425,7 @@ public class GlueService {
                              (t.getMongoDBTargets() != null && !t.getMongoDBTargets().isEmpty()) ||
                              (t.getHudiTargets() != null && !t.getHudiTargets().isEmpty());
         if (!hasTargets) {
-            throw new AwsException("InvalidInputException", "At least one crawl target must be specified.", 400);
+            throw GlueErrors.crawlerTargetsNotDefined();
         }
 
         // Jobs and crawlers skip normalizeName because AWS preserves their case
@@ -2407,7 +2448,7 @@ public class GlueService {
     public Crawler getCrawler(String name) {
         validateRequired(name, "Name");
         return crawlerStore.get(name)
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Crawler " + name + " not found.", 400));
+                .orElseThrow(() -> GlueErrors.crawlerNotFound(name));
     }
 
     public List<Crawler> getCrawlers() {
@@ -2479,21 +2520,26 @@ public class GlueService {
      */
     static void validateCronExpression(String expression) {
         String message = "Schedule must be a cron expression, for example cron(15 12 * * ? *).";
+        validateCronExpression(expression, message,
+                "Exactly one of day-of-month and day-of-week must be '?' in " + expression);
+    }
+
+    /** {@code message} is what a trigger reports for any schedule that is not a valid cron expression. */
+    static void validateCronExpression(String expression, String message, String dayFieldsMessage) {
         if (expression == null || !expression.startsWith("cron(") || !expression.endsWith(")")) {
-            throw new AwsException("InvalidInputException", message, 400);
+            throw GlueErrors.invalidInput(message);
         }
         String[] fields = expression.substring(5, expression.length() - 1).trim().split("\\s+");
         if (fields.length != 6) {
-            throw new AwsException("InvalidInputException", message, 400);
+            throw GlueErrors.invalidInput(message);
         }
         for (String field : fields) {
             if (!CRON_FIELD.matcher(field).matches()) {
-                throw new AwsException("InvalidInputException", message, 400);
+                throw GlueErrors.invalidInput(message);
             }
         }
         if ("?".equals(fields[2]) == "?".equals(fields[4])) {
-            throw new AwsException("InvalidInputException",
-                    "Exactly one of day-of-month and day-of-week must be '?' in " + expression, 400);
+            throw GlueErrors.invalidInput(dayFieldsMessage);
         }
     }
 
@@ -2652,7 +2698,7 @@ public class GlueService {
     public Trigger getTrigger(String name) {
         validateRequired(name, "Name");
         return triggerStore.get(name)
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Trigger " + name + " not found.", 400));
+                .orElseThrow(GlueErrors::triggerNotFound);
     }
 
     public List<Trigger> allTriggers() {
@@ -2787,7 +2833,12 @@ public class GlueService {
             }
         }
         if ("SCHEDULED".equals(trigger.getType())) {
-            validateCronExpression(trigger.getSchedule());
+            String schedule = trigger.getSchedule();
+            if (schedule == null || schedule.isBlank()) {
+                throw GlueErrors.triggerScheduleRequired();
+            }
+            String invalid = GlueErrors.invalidScheduleMessage(schedule);
+            validateCronExpression(schedule, invalid, invalid);
         }
         if ("CONDITIONAL".equals(trigger.getType())) {
             validatePredicate(trigger.getPredicate());
@@ -2795,8 +2846,11 @@ public class GlueService {
     }
 
     private void validatePredicate(Predicate predicate) {
-        if (predicate == null || predicate.getConditions() == null || predicate.getConditions().isEmpty()) {
-            throw new AwsException("InvalidInputException", "A CONDITIONAL trigger needs a predicate.", 400);
+        if (predicate == null) {
+            throw GlueErrors.triggerPredicateRequired();
+        }
+        if (predicate.getConditions() == null || predicate.getConditions().isEmpty()) {
+            throw GlueErrors.triggerConditionsRequired();
         }
         if (predicate.getLogical() != null && !Set.of("AND", "ANY").contains(predicate.getLogical())) {
             throw new AwsException("InvalidInputException", "Logical must be AND or ANY.", 400);
@@ -2829,7 +2883,7 @@ public class GlueService {
         // Jobs and crawlers skip normalizeName because AWS preserves their case
         String name = update.getName();
         Crawler existing = crawlerStore.get(name)
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Crawler " + update.getName() + " not found.", 400));
+                .orElseThrow(() -> GlueErrors.crawlerNotFound(name));
 
         Crawler updated = new Crawler();
         updated.setName(existing.getName());
@@ -2861,7 +2915,7 @@ public class GlueService {
         // Jobs and crawlers skip normalizeName because AWS preserves their case
         String normalizedName = name;
         if (crawlerStore.get(normalizedName).isEmpty()) {
-            throw new AwsException("EntityNotFoundException", "Crawler " + name + " not found.", 400);
+            throw GlueErrors.crawlerNotFound(name);
         }
         crawlerStore.delete(normalizedName);
         resourceGroupsTaggingService.deleteResources(List.of(crawlerArn(region, normalizedName)), region);
@@ -2894,7 +2948,7 @@ public class GlueService {
     public Connection getConnection(String name, boolean hidePassword) {
         validateRequired(name, "Name");
         Connection connection = connectionStore.get(name)
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Connection " + name + " not found.", 400));
+                .orElseThrow(() -> GlueErrors.connectionNotFound(name, regionResolver.getAccountId()));
         return hidePassword ? connection.withoutPassword() : connection;
     }
 
@@ -2935,7 +2989,7 @@ public class GlueService {
         validateRequired(name, "Name");
         validateRequired(input, "ConnectionInput");
         Connection existing = connectionStore.get(name)
-                .orElseThrow(() -> new AwsException("EntityNotFoundException", "Connection " + name + " not found.", 400));
+                .orElseThrow(() -> GlueErrors.connectionNotFoundNamed(name));
         validateConnectionInput(input);
         Connection updated = toConnection(input);
         encryptConnectionPasswords(updated.getConnectionProperties(), region);
@@ -2948,32 +3002,47 @@ public class GlueService {
 
     public void deleteConnection(String name, String region) {
         validateRequired(name, "ConnectionName");
+        if (!removeConnection(name, region)) {
+            throw GlueErrors.connectionNotFoundForDelete();
+        }
+    }
+
+    private boolean removeConnection(String name, String region) {
         if (connectionStore.get(name).isEmpty()) {
-            throw new AwsException("EntityNotFoundException", "Connection " + name + " not found.", 400);
+            return false;
         }
         connectionStore.delete(name);
         resourceGroupsTaggingService.deleteResources(List.of(connectionArn(region, name)), region);
         LOG.infov("Deleted Glue Connection: {0}", name);
+        return true;
     }
 
     /** Deletes what it can; the names that could not be deleted come back keyed in the errors map. */
     public BatchDeleteConnectionResult batchDeleteConnections(List<String> names, String region) {
+        validateBatchDeleteConnectionNames(names);
+        List<String> succeeded = new ArrayList<>();
+        Map<String, ErrorDetail> errors = new LinkedHashMap<>();
+        for (String name : names) {
+            if (removeConnection(name, region)) {
+                succeeded.add(name);
+            } else {
+                errors.put(name, GlueErrors.batchConnectionMiss(name, regionResolver.getAccountId()));
+            }
+        }
+        return new BatchDeleteConnectionResult(succeeded, errors);
+    }
+
+    void validateBatchDeleteConnectionNames(List<String> names) {
         validateRequired(names, "ConnectionNameList");
         if (names.size() > MAX_BATCH_DELETE_CONNECTIONS) {
             throw new AwsException("InvalidInputException",
                     "ConnectionNameList must have at most " + MAX_BATCH_DELETE_CONNECTIONS + " items.", 400);
         }
-        List<String> succeeded = new ArrayList<>();
-        Map<String, ErrorDetail> errors = new LinkedHashMap<>();
-        for (String name : names) {
-            try {
-                deleteConnection(name, region);
-                succeeded.add(name);
-            } catch (AwsException e) {
-                errors.put(name, new ErrorDetail(e.getErrorCode(), e.getMessage()));
-            }
+        // A null member would become a null key in the error map, which the JSON writer cannot serialize.
+        if (names.stream().anyMatch(Objects::isNull)) {
+            throw new AwsException("SerializationException", "ConnectionNameList must not contain a null element.",
+                    400);
         }
-        return new BatchDeleteConnectionResult(succeeded, errors);
     }
 
     /**
@@ -3107,6 +3176,28 @@ public class GlueService {
         return policy.getPolicyHash();
     }
 
+    /**
+     * The Data Catalog resource policy of the account and Region {@code arn} names, whichever account asks, when the ARN
+     * names a Data Catalog resource: the catalog, or a catalog, database, table, user-defined function or connection in
+     * the hierarchy AWS roots at it. Empty for any other Glue resource, a job or a crawler, which AWS does not let the
+     * policy govern ("You can only use an AWS Glue resource policy to manage permissions for Data Catalog resources"),
+     * and when the account holds none.
+     */
+    public Optional<String> storedCatalogPolicy(String arn) {
+        if (!AwsArnUtils.isArnFor(arn, "glue")) {
+            return Optional.empty();
+        }
+        AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
+        String resource = parsed.resource();
+        if (!CATALOG_KEY.equals(resource) && DATA_CATALOG_PREFIXES.stream().noneMatch(resource::startsWith)) {
+            return Optional.empty();
+        }
+        Optional<GluePolicy> policy = resourcePolicyStore instanceof RegionScopedStorage<GluePolicy> scoped
+                ? scoped.readInAccount(parsed.accountId(), parsed.region(), CATALOG_KEY)
+                : resourcePolicyStore.get(CATALOG_KEY);
+        return policy.map(GluePolicy::getPolicyInJson);
+    }
+
     public GluePolicy getResourcePolicy() {
         return resourcePolicyStore.get(CATALOG_KEY)
                 .orElseThrow(() -> new AwsException("EntityNotFoundException", "Policy not found", 400));
@@ -3200,11 +3291,11 @@ public class GlueService {
             throw new AwsException("InvalidInputException", "PolicyInJson must be at least 2 characters.", 400);
         }
         try {
-            JsonNode document = POLICY_JSON.readTree(policyInJson);
+            JsonNode document = JSON.readTree(policyInJson);
             if (document == null || !document.isObject()) {
                 throw new AwsException("InvalidInputException", "PolicyInJson must be a JSON policy document.", 400);
             }
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new AwsException("InvalidInputException", "PolicyInJson is not valid JSON: " + e.getOriginalMessage(), 400);
         }
     }
@@ -3230,7 +3321,9 @@ public class GlueService {
 
     public void tagResource(String arn, Map<String, String> tags, String region) {
         validateArn(arn);
-        if (arn.contains(":registry/") || arn.contains(":schema/")) {
+        if (GlueCustomEntityService.ownsArn(arn)) {
+            customEntities.tagResource(arn, tags, region);
+        } else if (arn.contains(":registry/") || arn.contains(":schema/")) {
             schemaRegistryService.tagResource(arn, tags, region);
         } else {
             validateResourceExists(arn);
@@ -3240,7 +3333,9 @@ public class GlueService {
 
     public void untagResource(String arn, List<String> tagKeys, String region) {
         validateArn(arn);
-        if (arn.contains(":registry/") || arn.contains(":schema/")) {
+        if (GlueCustomEntityService.ownsArn(arn)) {
+            customEntities.untagResource(arn, tagKeys, region);
+        } else if (arn.contains(":registry/") || arn.contains(":schema/")) {
             schemaRegistryService.untagResource(arn, tagKeys, region);
         } else {
             validateResourceExists(arn);
@@ -3250,7 +3345,9 @@ public class GlueService {
 
     public Map<String, String> getTags(String arn, String region) {
         validateArn(arn);
-        if (arn.contains(":registry/") || arn.contains(":schema/")) {
+        if (GlueCustomEntityService.ownsArn(arn)) {
+            return customEntities.getTags(arn, region);
+        } else if (arn.contains(":registry/") || arn.contains(":schema/")) {
             return schemaRegistryService.getTags(arn, region);
         } else {
             validateResourceExists(arn);
@@ -3284,7 +3381,7 @@ public class GlueService {
 
     private void validateArn(String arn) {
         if (!AwsArnUtils.looksLikeArn(arn)) {
-            throw new AwsException("InvalidInputException", "Invalid ARN", 400);
+            throw GlueErrors.invalidArn();
         }
     }
 
@@ -3514,8 +3611,8 @@ public class GlueService {
         return region + ":" + name;
     }
 
-    private static AwsException dataQualityRulesetNotFound(String name) {
-        return new AwsException("EntityNotFoundException", "Data quality ruleset not found: " + name, 400);
+    private AwsException dataQualityRulesetNotFound(String name) {
+        return GlueErrors.dataQualityRulesetNotFound(name, regionResolver.getAccountId());
     }
 
     private static void validateDataQualityName(String value, String field) {
@@ -3547,7 +3644,7 @@ public class GlueService {
 
     public record Page<T>(List<T> items, String nextToken) {}
 
-    <T> Page<T> paginate(List<T> all, Integer maxResults, String nextToken) {
+    static <T> Page<T> paginate(List<T> all, Integer maxResults, String nextToken) {
         return paginate(() -> all, maxResults, nextToken, 1000);
     }
 
@@ -3560,7 +3657,7 @@ public class GlueService {
         return new Page<>(page.items(), page.nextToken());
     }
 
-    private <T> Page<T> paginate(Supplier<List<T>> items, Integer maxResults, String nextToken, int maximum) {
+    private static <T> Page<T> paginate(Supplier<List<T>> items, Integer maxResults, String nextToken, int maximum) {
         int limit = pageLimit(maxResults, maximum);
         List<T> all = items.get();
         int start = 0;

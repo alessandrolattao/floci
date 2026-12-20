@@ -3,9 +3,9 @@ package io.floci.aws.services.cloudwatch.dashboards;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.services.cloudwatch.dashboards.model.Dashboard;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageBackend;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -140,6 +140,23 @@ class CloudWatchDashboardsServiceTest {
 
         assertEquals(List.of("c"),
                 service.listDashboards(null, REGION).stream().map(Dashboard::getDashboardName).toList());
+    }
+
+    /**
+     * The tags read are a copy: changing it leaves the dashboard's tags as they are, and a later tag change leaves an
+     * earlier read as it was, so IAM's read of them can neither change them nor see them change under it.
+     */
+    @Test
+    void theTagsReadAreACopy() {
+        service.putDashboard("copy", BODY, Map.of("team", "platform"), REGION);
+        String arn = service.getDashboard("copy", REGION).getDashboardArn();
+
+        Map<String, String> read = service.listTagsForResource(arn, REGION);
+        read.put("forged", "yes");
+        service.tagResource(arn, Map.of("later", "change"), REGION);
+
+        assertEquals(Map.of("team", "platform", "later", "change"), service.listTagsForResource(arn, REGION));
+        assertEquals(Map.of("team", "platform", "forged", "yes"), read);
     }
 
     @Test
@@ -336,6 +353,9 @@ class CloudWatchDashboardsServiceTest {
         String arn = service.getDashboard("ops", REGION).getDashboardArn();
         String ghost = arn.replace("dashboard/ops", "dashboard/nosuch");
         assertTrue(CloudWatchDashboardsService.isDashboardArn(ghost));
+        // An alarm whose name holds the word is still an alarm.
+        assertFalse(CloudWatchDashboardsService.isDashboardArn(
+                "arn:aws:cloudwatch:us-east-1:000000000000:alarm:x:dashboard/ops"));
 
         for (Runnable call : List.<Runnable>of(
                 () -> service.tagResource(ghost, Map.of("env", "prod"), REGION),
@@ -353,15 +373,12 @@ class CloudWatchDashboardsServiceTest {
     }
 
     @Test
-    void deleteDashboardsIsBestEffortWhenOneNameIsMissing() {
+    void deleteDashboardsSkipsAMissingNameAndDeletesTheRest() {
         service.putDashboard("a", BODY, REGION);
         service.putDashboard("b", BODY, REGION);
 
-        AwsException e = assertThrows(AwsException.class,
-                () -> service.deleteDashboards(List.of("a", "missing", "b"), REGION));
-        assertEquals("ResourceNotFound", e.getErrorCode());
-        // AWS attempts to delete as many dashboards as possible, so the two that existed are
-        // gone even though the batch errored, and a name after the missing one is still tried.
+        service.deleteDashboards(List.of("a", "missing", "b"), REGION);
+
         assertEquals(0, service.listDashboards(null, REGION).size());
     }
 }

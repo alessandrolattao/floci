@@ -1,15 +1,17 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.ApiShapeConverter;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.emrcontainers.EmrContainersService;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,7 +37,7 @@ public class EmrContainersCfnProvisioner implements CfnResourceProvisioner {
     private static final String TYPE = "AWS::EMRContainers::VirtualCluster";
     /** The tags an in-place update is about to change, for {@link #rollbackUpdate} to put back. */
     static final String SNAPSHOT_ATTR = "__FlociEmrContainersVirtualClusterUpdateSnapshot";
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     /** The schema's read-only properties, which a user cannot set. */
     private static final List<String> READ_ONLY = List.of("Arn", "Id");
     private static final String SYSTEM_TAG_PREFIX = "aws:";
@@ -109,26 +111,20 @@ public class EmrContainersCfnProvisioner implements CfnResourceProvisioner {
         if (ctx.isUpdate()) {
             ReplacementCleanup.endRollbackRetry(r);
         }
-        Map<String, String> attributesBefore = new HashMap<>(r.getAttributes());
         JsonNode template = new CfnPropertyTypes.HandlerReader(ctx.engine()).read(TYPE, props);
-        for (String readOnly : READ_ONLY) {
-            if (template.has(readOnly)) {
-                throw new AwsException("InvalidRequest",
-                        readOnly + " is a ReadOnly property which cannot be specified in the template", 400);
-            }
-        }
+        CfnExceptions.refuseReadOnly(template, READ_ONLY);
         Map<String, String> tags = new LinkedHashMap<>();
-        template.path("Tags").forEach(tag -> tags.put(tag.path("Key").asText(), tag.path("Value").asText()));
+        template.path("Tags").forEach(tag -> tags.put(JsonNodes.asText(tag.path("Key")), JsonNodes.asText(tag.path("Value"))));
         // A stack from before this type had a provisioner, or deployed while EMR on EKS was disabled, holds the
         // dispatcher's stub, which names no virtual cluster: taking over its id is a create.
-        boolean stub = CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), attributesBefore);
+        boolean stub = CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), r.getAttributes());
         if (ctx.isUpdate() && !stub && !ctx.changes(TYPE, props).requiresReplacement()) {
             updateTagsInPlace(r, ctx, tags);
         } else {
             ObjectNode request = MAPPER.createObjectNode();
             request.set("name", template.path("Name"));
-            request.set("containerProvider", CfnApiShapeConverter.convert(template.get("ContainerProvider"),
-                    CfnApiShapeConverter.OMIT_NULL_PROPERTIES));
+            request.set("containerProvider", ApiShapeConverter.convert(template.get("ContainerProvider"),
+                    ApiShapeConverter.OMIT_NULL_PROPERTIES));
             request.put("clientToken", UUID.randomUUID().toString());
             if (!tags.isEmpty()) {
                 request.set("tags", MAPPER.valueToTree(tags));
@@ -140,9 +136,8 @@ public class EmrContainersCfnProvisioner implements CfnResourceProvisioner {
                 request.set("sessionEnabled", template.get("SessionEnabled"));
             }
             ObjectNode created = service.createVirtualCluster(request);
-            publish(r, created.path("id").asText(), created.path("arn").asText());
+            publish(r, JsonNodes.asText(created.path("id")), JsonNodes.asText(created.path("arn")));
         }
-        ReplacementCleanup.record(r, ctx, attributesBefore);
     }
 
     /**
@@ -153,7 +148,7 @@ public class EmrContainersCfnProvisioner implements CfnResourceProvisioner {
     private void updateTagsInPlace(StackResource r, ProvisionContext ctx, Map<String, String> tags) {
         String id = ctx.priorPhysicalId();
         JsonNode cluster = liveCluster(id);
-        String arn = cluster.path("arn").asText();
+        String arn = JsonNodes.asText(cluster.path("arn"));
         ObjectNode snapshot = MAPPER.createObjectNode();
         snapshot.put("arn", arn);
         snapshot.set("tags", cluster.path("tags").isObject() ? cluster.get("tags") : MAPPER.createObjectNode());
@@ -183,7 +178,7 @@ public class EmrContainersCfnProvisioner implements CfnResourceProvisioner {
             }
             throw e;
         }
-        if ("TERMINATED".equals(cluster.path("state").asText())) {
+        if ("TERMINATED".equals(JsonNodes.asText(cluster.path("state")))) {
             throw notFound;
         }
         return cluster;
@@ -191,8 +186,8 @@ public class EmrContainersCfnProvisioner implements CfnResourceProvisioner {
 
     private void restoreTags(JsonNode snapshot) {
         Map<String, String> tags = new LinkedHashMap<>();
-        snapshot.path("tags").properties().forEach(tag -> tags.put(tag.getKey(), tag.getValue().asText()));
-        reconcileTags(snapshot.path("arn").asText(), tags);
+        snapshot.path("tags").properties().forEach(tag -> tags.put(tag.getKey(), JsonNodes.asText(tag.getValue())));
+        reconcileTags(JsonNodes.asText(snapshot.path("arn")), tags);
     }
 
     /** Drives the virtual cluster's tags to {@code desired}, removing every other but an {@code aws:} one. */

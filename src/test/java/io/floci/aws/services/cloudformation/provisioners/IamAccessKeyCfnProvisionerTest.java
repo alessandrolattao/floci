@@ -1,13 +1,15 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.model.AccessKey;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashMap;
 import java.util.Optional;
@@ -36,7 +38,7 @@ class IamAccessKeyCfnProvisionerTest {
 
     private final IamService iam = mock(IamService.class);
     private final IamAccessKeyCfnProvisioner provisioner = new IamAccessKeyCfnProvisioner(iam);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     @Test
     void publishesTheIdAndSecret() throws Exception {
@@ -144,17 +146,18 @@ class IamAccessKeyCfnProvisionerTest {
 
     @Test
     void bumpingSerialOnUpdateRotatesTheKey() throws Exception {
-        StackResource r = resource();
-        r.setPhysicalId("AKIA1");
-        r.getAttributes().put("Id", "AKIA1");
-        r.getAttributes().put(SERIAL_ATTR, "1");
+        StackResource previous = resource();
+        previous.setPhysicalId("AKIA1");
+        previous.getAttributes().put("Id", "AKIA1");
+        previous.getAttributes().put(SERIAL_ATTR, "1");
         when(iam.findUserNameByAccessKeyId("AKIA1")).thenReturn(Optional.of("alice"));
         AccessKey rotated = new AccessKey();
         rotated.setAccessKeyId("AKIA2");
         rotated.setSecretAccessKey("secret-2");
         when(iam.createAccessKey("alice")).thenReturn(rotated);
 
-        provisioner.provision(r, props("{\"UserName\": \"alice\", \"Serial\": 2}"), ctx("AKIA1"));
+        StackResource r = ProvisionContexts.provisionUpdate(provisioner, previous,
+                props("{\"UserName\": \"alice\", \"Serial\": 2}"), ctx("AKIA1"));
 
         assertEquals("AKIA2", r.getPhysicalId());
         verify(iam).createAccessKey("alice");
@@ -193,7 +196,7 @@ class IamAccessKeyCfnProvisionerTest {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null ? null : node.asText();
+            return node == null ? null : JsonNodes.asText(node);
         });
         return new ProvisionContext(engine, "us-east-1", "000000000000", "my-stack", priorPhysicalId);
     }

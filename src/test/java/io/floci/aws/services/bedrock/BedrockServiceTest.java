@@ -1,23 +1,25 @@
 package io.floci.aws.services.bedrock;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.bedrock.model.EnforcedGuardrailConfiguration;
 import io.floci.aws.services.bedrock.model.Guardrail;
 import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.kms.model.KmsKey;
+import io.floci.core.storage.InMemoryStorage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static io.floci.aws.services.bedrock.BedrockEnforcedGuardrailFixtures.withMinimalPolicy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -35,7 +37,7 @@ class BedrockServiceTest {
     private static final String KEY_ID = "8f2b1c4e-0a7d-4e5f-9b31-6c8d2e4f7a90";
     private static final String KEY_ARN = "arn:aws:kms:" + REGION + ":" + ACCOUNT + ":key/" + KEY_ID;
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private KmsService kmsService;
     private BedrockService service;
 
@@ -63,7 +65,7 @@ class BedrockServiceTest {
         request.put("name", name);
         request.put("blockedInputMessaging", "input blocked");
         request.put("blockedOutputsMessaging", "output blocked");
-        return request;
+        return withMinimalPolicy(request);
     }
 
     private Guardrail create(String name) {
@@ -86,20 +88,20 @@ class BedrockServiceTest {
     void createRenamesPolicyConfigMembersToTheirReadShapes() {
         ObjectNode request = createRequest("policies");
         request.putObject("topicPolicyConfig").putArray("topicsConfig").addObject()
-                .put("name", "Investments").put("type", "DENY");
+                .put("name", "Investments").put("definition", "Investment advice").put("type", "DENY");
         request.putObject("contentPolicyConfig").putArray("filtersConfig").addObject()
-                .put("type", "HATE").put("inputStrength", "HIGH");
+                .put("type", "HATE").put("inputStrength", "HIGH").put("outputStrength", "HIGH");
         request.putObject("wordPolicyConfig").putArray("wordsConfig").addObject().put("text", "forbidden");
         request.putObject("sensitiveInformationPolicyConfig").putArray("piiEntitiesConfig").addObject()
                 .put("type", "EMAIL").put("action", "BLOCK");
 
         Guardrail guardrail = service.createGuardrail(request, REGION);
 
-        assertEquals("Investments", guardrail.getTopicPolicy().path("topics").path(0).path("name").asText());
-        assertEquals("HATE", guardrail.getContentPolicy().path("filters").path(0).path("type").asText());
-        assertEquals("forbidden", guardrail.getWordPolicy().path("words").path(0).path("text").asText());
+        assertEquals("Investments", guardrail.getTopicPolicy().path("topics").path(0).path("name").asString());
+        assertEquals("HATE", guardrail.getContentPolicy().path("filters").path(0).path("type").asString());
+        assertEquals("forbidden", guardrail.getWordPolicy().path("words").path(0).path("text").asString());
         assertEquals("EMAIL",
-                guardrail.getSensitiveInformationPolicy().path("piiEntities").path(0).path("type").asText());
+                guardrail.getSensitiveInformationPolicy().path("piiEntities").path(0).path("type").asString());
     }
 
     @Test
@@ -678,8 +680,8 @@ class BedrockServiceTest {
         assertEquals(version.getGuardrailId(), stored.getGuardrailId());
         assertEquals(version.getGuardrailArn(), stored.getGuardrailArn());
         assertEquals("1", stored.getGuardrailVersion());
-        assertEquals("SELECTIVE", stored.getSelectiveContentGuarding().get("system").asText());
-        assertEquals("ALL", stored.getModelEnforcement().get("includedModels").get(0).asText());
+        assertEquals("SELECTIVE", stored.getSelectiveContentGuarding().get("system").asString());
+        assertEquals("ALL", stored.getModelEnforcement().get("includedModels").get(0).asString());
         assertEquals(CALLER, stored.getCreatedBy());
         assertEquals(CALLER, stored.getUpdatedBy());
         assertNotNull(stored.getCreatedAt());

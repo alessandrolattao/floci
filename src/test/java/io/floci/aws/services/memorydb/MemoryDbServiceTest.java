@@ -69,6 +69,7 @@ class MemoryDbServiceTest {
         containerManager = mock(MemoryDbContainerManager.class);
         proxyManager = mock(MemoryDbProxyManager.class);
         sigV4Validator = mock(SigV4Validator.class);
+        when(sigV4Validator.admits(any(), any(), any(), any(), any(), any())).thenCallRealMethod();
         StorageFactory storageFactory = mock(StorageFactory.class);
         config = mock(EmulatorConfig.class);
         regionResolver = mock(RegionResolver.class);
@@ -85,6 +86,9 @@ class MemoryDbServiceTest {
         when(regionResolver.buildArn(anyString(), anyString(), anyString())).thenAnswer(inv ->
                 AwsArnUtils.Arn.of(inv.getArgument(0), inv.getArgument(1),
                         "000000000000", inv.getArgument(2)).toString());
+        when(regionResolver.buildArn(anyString(), anyString(), anyString(), anyString())).thenAnswer(inv ->
+                AwsArnUtils.Arn.of(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2),
+                        inv.getArgument(3)).toString());
 
         when(storageFactory.create(anyString(), anyString(), any())).thenAnswer(inv -> AccountAwareStorageBackend.inMemory("000000000000"));
         when(containerManager.tryStart(anyString(), anyString(), any(), anyString(), anyString(), anyString()))
@@ -173,6 +177,36 @@ class MemoryDbServiceTest {
 
         service.untagResource(arn, List.of("env"));
         assertFalse(service.listTags(arn).containsKey("env"));
+    }
+
+    /**
+     * Each map of tags MemoryDB answers is a copy: changing it leaves the stored tags as they are, and a later tag
+     * change leaves an earlier answer as it was, so IAM's read of them ({@code storedTags}) can neither change them nor
+     * see them change under it.
+     */
+    @Test
+    void theTagsAnsweredAreCopiesOfTheStoredOnes() {
+        User userSpec = new User();
+        userSpec.setName("copy-user");
+        userSpec.setAuthMode(AuthMode.PASSWORD);
+        userSpec.setPasswords(List.of("passwordpassword1"));
+        userSpec.setAccessString("on ~* +@all");
+        userSpec.setTags(new LinkedHashMap<>(Map.of("team", "red")));
+        String arn = service.createUser(userSpec, "us-east-1").getArn();
+
+        Map<String, String> listed = service.listTags(arn);
+        Map<String, String> stored = service.storedTags(arn);
+        Map<String, String> tagged = service.tagResource(arn, Map.of("env", "dev"));
+        Map<String, String> untagged = service.untagResource(arn, List.of("env"));
+        for (Map<String, String> answer : List.of(listed, stored, tagged, untagged)) {
+            answer.put("forged", "yes");
+        }
+
+        assertEquals(Map.of("team", "red"), service.listTags(arn));
+        assertEquals(Map.of("team", "red"), service.storedTags(arn));
+        service.tagResource(arn, Map.of("later", "change"));
+        assertEquals(Map.of("team", "red", "forged", "yes"), listed);
+        assertEquals(Map.of("team", "red", "env", "dev", "forged", "yes"), tagged);
     }
 
     @Test
@@ -381,9 +415,16 @@ class MemoryDbServiceTest {
         return validator.getValue();
     }
 
+    /**
+     * "The IAM identity needs an associated policy to grant the memorydb:Connect action to the MemoryDB cluster and
+     * MemoryDB user": a token whose signature holds signs in only when its signer may connect to both, and a long-term
+     * key is looked up in the cluster's account.
+     */
     @Test
     void iamAuthDelegatesToSigV4Validator() {
-        when(sigV4Validator.validate(anyString(), anyString(), anyString())).thenReturn(true);
+        when(sigV4Validator.validate("presigned-token", "iam-cluster", "iam-user", "000000000000")).thenReturn(true);
+        List<String> resources = List.of("arn:aws:memorydb:us-east-1:000000000000:cluster/iam-cluster",
+                "arn:aws:memorydb:us-east-1:000000000000:user/iam-user");
 
         User userSpec = new User();
         userSpec.setName("iam-user");
@@ -401,7 +442,43 @@ class MemoryDbServiceTest {
         spec.setAclName("iam-acl");
         service.createCluster(spec, "us-east-1");
 
-        assertTrue(service.authenticate("iam-cluster", "iam-user", "presigned-token"));
+        assertFalse(service.authenticate("iam-cluster", "iam-user", "presigned-token", "us-east-1"),
+                "a signer refused memorydb:Connect");
+        when(sigV4Validator.authorizes("presigned-token", resources, null)).thenReturn(true);
+        assertTrue(service.authenticate("iam-cluster", "iam-user", "presigned-token", "us-east-1"));
+        // A proxy's connection checks from where it comes.
+        assertFalse(startedProxyValidator().authenticate("iam-user", "presigned-token", "203.0.113.7"));
+        when(sigV4Validator.authorizes("presigned-token", resources, "203.0.113.7")).thenReturn(true);
+        assertTrue(startedProxyValidator().authenticate("iam-user", "presigned-token", "203.0.113.7"));
+    }
+
+    /** A cluster and user persisted without their ARNs are named by the ARNs MemoryDB mints for them. */
+    @Test
+    void iamTokenConnectsToTheMintedArnsOfAClusterAndUserStoredWithoutThem() {
+        when(sigV4Validator.validate("presigned-token", "iam-cluster", "iam-user", "000000000000")).thenReturn(true);
+        when(sigV4Validator.authorizes("presigned-token", List.of(
+                "arn:aws:memorydb:us-east-1:000000000000:cluster/iam-cluster",
+                "arn:aws:memorydb:us-east-1:000000000000:user/iam-user"), null)).thenReturn(true);
+
+        User userSpec = new User();
+        userSpec.setName("iam-user");
+        userSpec.setAuthMode(AuthMode.IAM);
+        userSpec.setAccessString("on ~* +@all");
+        User user = service.createUser(userSpec, "us-east-1");
+
+        Acl aclSpec = new Acl();
+        aclSpec.setName("iam-acl");
+        aclSpec.setUserNames(List.of("default", "iam-user"));
+        service.createAcl(aclSpec, "us-east-1");
+
+        Cluster spec = new Cluster();
+        spec.setName("iam-cluster");
+        spec.setAclName("iam-acl");
+        Cluster cluster = service.createCluster(spec, "us-east-1");
+        user.setArn(null);
+        cluster.setArn(null);
+
+        assertTrue(service.authenticate("iam-cluster", "iam-user", "presigned-token", "us-east-1"));
     }
 
     @Test

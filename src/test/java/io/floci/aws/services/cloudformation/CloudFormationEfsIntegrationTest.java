@@ -1,13 +1,14 @@
 package io.floci.aws.services.cloudformation;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.testing.CfnRequests;
 import io.floci.aws.testing.CfnStackWaits;
+import io.floci.aws.testing.Ec2Requests;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.path.xml.XmlPath;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
 
 import java.util.List;
 
@@ -82,18 +83,34 @@ class CloudFormationEfsIntegrationTest {
                 """.formatted(fileSystemProperties, mountTargetSecurityGroup);
     }
 
+    /** The subnet the templates name; a mount target takes its placement from a subnet EC2 holds, so this one is made. */
+    private static final String TEMPLATE_SUBNET = "subnet-0123456789abcdef0";
+    private static String subnetId;
+
+    private static synchronized String subnet() {
+        if (subnetId == null) {
+            String vpcId = Ec2Requests.createVpc("000000000000", "10.50.0.0/24");
+            subnetId = Ec2Requests.createSubnet("000000000000", vpcId, "10.50.0.0/25");
+        }
+        return subnetId;
+    }
+
+    private static String withRealSubnet(String template) {
+        return template.replace(TEMPLATE_SUBNET, subnet());
+    }
+
     private static void createStack(String stackName, String template) {
-        CfnRequests.deploy("CreateStack", stackName, template, CFN_AUTH, "CREATE_COMPLETE");
+        CfnRequests.deploy("CreateStack", stackName, withRealSubnet(template), CFN_AUTH, "CREATE_COMPLETE");
     }
 
     private static void updateStack(String stackName, String template) {
-        CfnRequests.deploy("UpdateStack", stackName, template, CFN_AUTH, "UPDATE_COMPLETE");
+        CfnRequests.deploy("UpdateStack", stackName, withRealSubnet(template), CFN_AUTH, "UPDATE_COMPLETE");
     }
 
     private static void submitUpdate(String stackName, String template) {
         CfnRequests.cfn("UpdateStack", stackName)
             .header("Authorization", CFN_AUTH)
-            .formParam("TemplateBody", template)
+            .formParam("TemplateBody", withRealSubnet(template))
         .when()
             .post("/")
         .then()
@@ -150,27 +167,27 @@ class CloudFormationEfsIntegrationTest {
 
             JsonNode volumes = task.path("volumes");
             assertEquals(3, volumes.size());
-            assertEquals("shared", volumes.get(0).path("name").asText());
+            assertEquals("shared", volumes.get(0).path("name").asString());
             assertEquals(fileSystemId, volumes.get(0).path("efsVolumeConfiguration")
-                    .path("fileSystemId").asText());
+                    .path("fileSystemId").asString());
             assertEquals("/", volumes.get(0).path("efsVolumeConfiguration")
-                    .path("rootDirectory").asText());
+                    .path("rootDirectory").asString());
             assertEquals("ENABLED", volumes.get(0).path("efsVolumeConfiguration")
-                    .path("transitEncryption").asText());
-            assertEquals("scratch", volumes.get(1).path("name").asText());
+                    .path("transitEncryption").asString());
+            assertEquals("scratch", volumes.get(1).path("name").asString());
             assertTrue(volumes.get(1).path("efsVolumeConfiguration").isMissingNode());
             JsonNode docker = volumes.get(2).path("dockerVolumeConfiguration");
-            assertEquals("local", docker.path("driver").asText());
-            assertEquals("value", docker.path("driverOpts").path("MiXeDKey").asText());
-            assertEquals("platform", docker.path("labels").path("TeamName").asText());
+            assertEquals("local", docker.path("driver").asString());
+            assertEquals("value", docker.path("driverOpts").path("MiXeDKey").asString());
+            assertEquals("platform", docker.path("labels").path("TeamName").asString());
 
             JsonNode mountPoints = task.path("containerDefinitions").get(0).path("mountPoints");
             assertEquals(2, mountPoints.size());
-            assertEquals("shared", mountPoints.get(0).path("sourceVolume").asText());
-            assertEquals("/mnt/efs", mountPoints.get(0).path("containerPath").asText());
+            assertEquals("shared", mountPoints.get(0).path("sourceVolume").asString());
+            assertEquals("/mnt/efs", mountPoints.get(0).path("containerPath").asString());
             assertTrue(mountPoints.get(0).path("readOnly").asBoolean());
-            assertEquals("scratch", mountPoints.get(1).path("sourceVolume").asText());
-            assertEquals("/tmp/work", mountPoints.get(1).path("containerPath").asText());
+            assertEquals("scratch", mountPoints.get(1).path("sourceVolume").asString());
+            assertEquals("/tmp/work", mountPoints.get(1).path("containerPath").asString());
             assertTrue(mountPoints.get(1).path("readOnly").isMissingNode());
         } finally {
             CfnStackWaits.deleteStack(stackName, CFN_AUTH);
@@ -498,7 +515,7 @@ class CloudFormationEfsIntegrationTest {
         String fileSystemId = output(describe(stackName, CFN_AUTH), "FsId");
         given()
             .contentType("application/json")
-            .body("{\"FileSystemId\": \"" + fileSystemId + "\", \"SubnetId\": \"subnet-0123456789abcdef0\"}")
+            .body("{\"FileSystemId\": \"" + fileSystemId + "\", \"SubnetId\": \"" + subnet() + "\"}")
         .when()
             .post("/2015-02-01/mount-targets")
         .then()

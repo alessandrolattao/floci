@@ -1,8 +1,8 @@
 package io.floci.aws.services.codeartifact;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.PerKeyContainerPool;
@@ -78,7 +78,7 @@ class PypiserverSidecarClientTest {
             exchange.sendResponseHeaders(404, -1);
             exchange.close();
         });
-        PypiserverSidecarClient defaultClient = new PypiserverSidecarClient(manager, new ObjectMapper());
+        PypiserverSidecarClient defaultClient = new PypiserverSidecarClient(manager, JacksonConfig.jsonMapper());
 
         assertTrue(defaultClient.fetchPackageVersionAsset("pypi-repo-1", "dom", "repo", null,
                 "demo-pkg", "1.0.0", "demo_pkg-1.0.0.tar.gz").isEmpty());
@@ -288,6 +288,21 @@ class PypiserverSidecarClientTest {
     @Test
     void fetchPackageVersionAssetRejectsAVersionThatIsOnlyAPrefixOfAShorthandPostReleaseAlias() throws Exception {
         assertRequestedVersionRejectedAgainstRealVersion("1.0-r1");
+    }
+
+    /**
+     * PEP 440 reads a version's letters without regard to case ("All ascii letters should be interpreted case
+     * insensitively within a version"), so an uppercase keyword or alias continues the version as a lowercase one
+     * does: {@code 1.0.RC1} is not {@code 1.0}.
+     */
+    @Test
+    void fetchPackageVersionAssetRejectsAVersionThatIsOnlyAPrefixOfAnUppercaseReleaseCandidate() throws Exception {
+        assertRequestedVersionRejectedAgainstRealVersion("1.0.RC1");
+    }
+
+    @Test
+    void fetchPackageVersionAssetRejectsAVersionThatIsOnlyAPrefixOfAnUppercaseShorthandBetaAlias() throws Exception {
+        assertRequestedVersionRejectedAgainstRealVersion("1.0.B2");
     }
 
     /**
@@ -735,7 +750,7 @@ class PypiserverSidecarClientTest {
     }
 
     private PypiserverSidecarClient client(PypiserverSidecarManager manager) {
-        return new PypiserverSidecarClient(manager, new ObjectMapper(), HttpClient.newHttpClient());
+        return new PypiserverSidecarClient(manager, JacksonConfig.jsonMapper(), HttpClient.newHttpClient());
     }
 
     @SuppressWarnings("unchecked")

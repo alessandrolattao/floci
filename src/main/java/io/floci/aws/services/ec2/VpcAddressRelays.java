@@ -1,5 +1,7 @@
 package io.floci.aws.services.ec2;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.github.dockerjava.api.model.Container;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.docker.ContainerBuilder;
@@ -7,6 +9,8 @@ import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
 import io.floci.aws.core.common.docker.SocatTcpRelay;
+import io.floci.aws.core.storage.AccountAwareStorageBackend;
+import io.floci.aws.services.ec2.model.RouteTable;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 import org.jboss.logging.Logger;
 
@@ -24,7 +28,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * Endpoints served at their own address in a subnet, as an AWS service puts a network interface in a subnet for an
  * endpoint of a resource it runs there. A relay container joins the VPC's Docker network at an address EC2 leases
  * from the subnet, listens on the endpoint's port and forwards each connection to the Floci listener that serves the
- * endpoint, so endpoints in one VPC can share a port, each at its own address.
+ * endpoint, so endpoints in one VPC can share a port, each at its own address. One relay can listen on several
+ * ports, as a load balancer node serves each of its listeners at its one address, or on none, holding the address for
+ * ports to come.
  *
  * <p>A relay holds no state worth keeping: {@link #stopAll} removes every one when Floci stops, and a restart serves
  * each endpoint again at the address it held, which the owning service keeps with the endpoint. The relay also
@@ -50,6 +56,8 @@ public final class VpcAddressRelays {
     /** The network the relays share with Floci, or null for Floci's default. */
     private final String network;
     private final Placements placements;
+    /** Programs the relays' VPC routes ({@link VpcAddressRelayRoutes#none} when they get none). */
+    private final VpcAddressRelayRoutes routes;
     /** The relay serving each endpoint, by the endpoint's relay id. */
     private final Map<String, Served> served = new ConcurrentHashMap<>();
     /** Locks by endpoint, striped so they stay bounded: a serve and a stop of one endpoint never interleave. */
@@ -69,7 +77,8 @@ public final class VpcAddressRelays {
      */
     public VpcAddressRelays(VpcContainerLeases leases, ContainerBuilder containerBuilder,
                             ContainerLifecycleManager lifecycleManager, EmulatorConfig config, String service,
-                            String image, String network, Placements placements) {
+                            String image, String network, Placements placements, VpcAddressRelayRoutes routes) {
+        this.routes = routes;
         this.leases = leases;
         this.containerBuilder = containerBuilder;
         this.lifecycleManager = lifecycleManager;
@@ -83,17 +92,49 @@ public final class VpcAddressRelays {
         }
     }
 
+    /** A port a relay listens on at its address, and the port of its target it forwards each connection to. */
+    @RegisterForReflection
+    public record Forward(int port, int targetPort) {
+        @Override
+        public String toString() {
+            return port + "->" + targetPort;
+        }
+    }
+
     /**
-     * One endpoint to serve: its {@code port} at an address of {@code subnetId}, relayed to {@code targetHost} on
-     * {@code targetPort}.
+     * One endpoint to serve: each of its {@code forwards}' ports at an address of {@code subnetId}, relayed to
+     * {@code targetHost} on the forward's target port.
      *
-     * @param id    the endpoint's relay id, unique among the service's endpoints and valid in a Docker name
-     * @param vpcId the VPC the resource names beside its subnet, or null when it names none
-     * @param name  the endpoint, for the log
+     * @param id       the endpoint's relay id, unique among the service's endpoints and valid in a Docker name
+     * @param vpcId    the VPC the resource names beside its subnet, or null when it names none
+     * @param forwards the ports, each listened on once; none holds the address with nothing listening
+     * @param name     the endpoint, for the log
      */
     @RegisterForReflection
-    public record Relay(String id, String accountId, String region, String vpcId, String subnetId, int port,
-                        String targetHost, int targetPort, String name) {
+    public record Relay(String id, String accountId, String region, String vpcId, String subnetId,
+                        List<Forward> forwards, String targetHost, String name) {
+
+        public Relay {
+            forwards = List.copyOf(forwards);
+        }
+
+        /** An endpoint of one port, relayed to {@code targetHost} on {@code targetPort}. */
+        public Relay(String id, String accountId, String region, String vpcId, String subnetId, int port,
+                     String targetHost, int targetPort, String name) {
+            this(id, accountId, region, vpcId, subnetId, List.of(new Forward(port, targetPort)), targetHost, name);
+        }
+
+        /** Reads a relay as it was written down, also one written as a single {@code port} and {@code targetPort}. */
+        @JsonCreator
+        static Relay read(@JsonProperty("id") String id, @JsonProperty("accountId") String accountId,
+                          @JsonProperty("region") String region, @JsonProperty("vpcId") String vpcId,
+                          @JsonProperty("subnetId") String subnetId, @JsonProperty("forwards") List<Forward> forwards,
+                          @JsonProperty("port") Integer port, @JsonProperty("targetPort") Integer targetPort,
+                          @JsonProperty("targetHost") String targetHost, @JsonProperty("name") String name) {
+            List<Forward> read = forwards != null ? forwards
+                    : port != null && targetPort != null ? List.of(new Forward(port, targetPort)) : List.of();
+            return new Relay(id, accountId, region, vpcId, subnetId, read, targetHost, name);
+        }
     }
 
     /** A relay that may exist, and the address it was given. */
@@ -111,6 +152,26 @@ public final class VpcAddressRelays {
         void remove(Placement placement);
 
         List<Placement> all();
+
+        /** Placements kept in the owning service's storage, by account, so a restart finds every one. */
+        static Placements stored(AccountAwareStorageBackend<Placement> store) {
+            return new Placements() {
+                @Override
+                public void put(Placement placement) {
+                    store.putForAccount(placement.relay().accountId(), placement.relay().id(), placement);
+                }
+
+                @Override
+                public void remove(Placement placement) {
+                    store.deleteForAccount(placement.relay().accountId(), placement.relay().id());
+                }
+
+                @Override
+                public List<Placement> all() {
+                    return store.scanAllAccounts();
+                }
+            };
+        }
 
         /** Placements kept in memory only, gone with the process. */
         static Placements inMemory() {
@@ -162,13 +223,12 @@ public final class VpcAddressRelays {
         stopLocked(relay.id());
         // Docker refuses a second container under the name, so one it still has, however it came to be, goes.
         lifecycleManager.removeIfExistsStrict(containerName(relay.id()));
-        ContainerSpec spec = containerBuilder.newContainer(image)
+        ContainerBuilder.Builder builder = containerBuilder.newContainer(image)
                 .withName(containerName(relay.id()))
                 .withDockerNetwork(Optional.ofNullable(network))
-                .withHostDockerInternalOnLinux()
-                .withEntrypoint(List.of("socat"))
-                .withCmd(List.of(SocatTcpRelay.listen(relay.port()),
-                        SocatTcpRelay.connect(relay.targetHost(), relay.targetPort())))
+                .withHostDockerInternalOnLinux();
+        command(builder, relay);
+        ContainerSpec spec = builder
                 .withLabels(labels(relay))
                 .withLogRotation()
                 .build();
@@ -185,8 +245,9 @@ public final class VpcAddressRelays {
                 placements.put(new Placement(relay, lease.address()));
             }).containerId();
             served.put(relay.id(), new Served(relay, containerId, address.get()));
-            LOG.infov("{0} served at {1}:{2,number,#}, relayed to {3}:{4,number,#}", relay.name(), address.get(),
-                    relay.port(), relay.targetHost(), relay.targetPort());
+            LOG.infov("{0} served at {1}, relayed to {2} on ports {3}", relay.name(), address.get(),
+                    relay.targetHost(), relay.forwards());
+            queueRoutes(relay.id());
             return address.get();
         } catch (RuntimeException e) {
             String joined = joinedContainer.get();
@@ -203,6 +264,35 @@ public final class VpcAddressRelays {
                 }
             }
             throw e;
+        }
+    }
+
+    /**
+     * What the relay runs: socat for its one port, as the image's entrypoint, or a shell starting one socat per port
+     * and ending once none is left; with no port, a process that only keeps the container, and so the address, held.
+     * The shell's script names its positional parameters only, and each socat address follows it as an argument of
+     * its own, so no value is ever read as shell syntax.
+     */
+    private static void command(ContainerBuilder.Builder builder, Relay relay) {
+        List<Forward> forwards = relay.forwards();
+        if (forwards.size() == 1) {
+            builder.withEntrypoint(List.of("socat"))
+                    .withCmd(List.of(SocatTcpRelay.listen(forwards.getFirst().port()),
+                            SocatTcpRelay.connect(relay.targetHost(), forwards.getFirst().targetPort())));
+        } else if (forwards.isEmpty()) {
+            builder.withEntrypoint(List.of("tail")).withCmd(List.of("-f", "/dev/null"));
+        } else {
+            StringBuilder script = new StringBuilder();
+            List<String> addresses = new ArrayList<>();
+            for (Forward forward : forwards) {
+                addresses.add(SocatTcpRelay.listen(forward.port()));
+                addresses.add(SocatTcpRelay.connect(relay.targetHost(), forward.targetPort()));
+                script.append("socat \"${").append(addresses.size() - 1).append("}\" \"${").append(addresses.size())
+                        .append("}\" & ");
+            }
+            List<String> cmd = new ArrayList<>(List.of(script.append("wait").toString(), "sh"));
+            cmd.addAll(addresses);
+            builder.withEntrypoint(List.of("sh", "-c")).withCmd(cmd);
         }
     }
 
@@ -243,7 +333,51 @@ public final class VpcAddressRelays {
             served.remove(id, current);
             leases.releaseIfGone(current.containerId());
         }
+        routes.forget(id);
         placed.forEach(placements::remove);
+    }
+
+    /**
+     * Programs the VPC routes of every relay of the route table's VPC, as a route or an association of it changed, or
+     * a router its routes go through did ({@link VpcRouteTableListener}).
+     */
+    public void routeTableUpdated(String region, RouteTable routeTable) {
+        if (routeTable != null) {
+            vpcChanged(routeTable.getOwnerId(), region, routeTable.getVpcId());
+        }
+    }
+
+    /**
+     * Programs the VPC routes of every relay of {@code vpcId}, of {@code accountId} or of any account when null, as a
+     * route table or a target its routes go through changed ({@link VpcRouteTableListener}).
+     */
+    public void vpcChanged(String accountId, String region, String vpcId) {
+        if (vpcId == null || region == null) {
+            return;
+        }
+        for (Served current : List.copyOf(served.values())) {
+            Relay relay = current.relay();
+            if (vpcId.equals(vpcOf(current)) && region.equals(relay.region())
+                    && (accountId == null || accountId.equals(relay.accountId()))) {
+                queueRoutes(relay.id());
+            }
+        }
+    }
+
+    /** Queues a program of the relay's routes, which reads the relay as it is served when it runs. */
+    private void queueRoutes(String id) {
+        routes.queue(id, () -> {
+            Served current = served.get(id);
+            return current == null ? null : new VpcAddressRelayRoutes.Target(current.containerId(),
+                    current.relay().accountId(), current.relay().region(), vpcOf(current),
+                    current.relay().subnetId(), current.relay().targetHost(), current.relay().name());
+        });
+    }
+
+    /** The VPC the relay's address is in: its lease's, or the one its resource names. */
+    private String vpcOf(Served current) {
+        return leases.lease(current.containerId()).map(VpcContainerLeases.Lease::vpcId)
+                .orElse(current.relay().vpcId());
     }
 
     /**
@@ -287,7 +421,12 @@ public final class VpcAddressRelays {
                     leases.reclaim(placement.relay().accountId(), placement.relay().region(),
                                     placement.relay().subnetId(), name, List.of(placement.address()),
                                     placement.relay().name())
-                            .ifPresent(lease -> served.put(id, new Served(placement.relay(), name, lease.address())));
+                            .ifPresent(lease -> {
+                                served.put(id, new Served(placement.relay(), name, lease.address()));
+                                // Its namespace holds the routes it had then, which may have changed since.
+                                routes.mayHoldRoutes(id, name);
+                                queueRoutes(id);
+                            });
                 }
             }
         }
@@ -297,6 +436,11 @@ public final class VpcAddressRelays {
                 lifecycleManager.removeIfExists(survivor.getId());
             }
         }
+    }
+
+    /** Stops programming the relays' routes, as Floci shuts down. */
+    public void close() {
+        routes.close();
     }
 
     /**
@@ -333,7 +477,8 @@ public final class VpcAddressRelays {
 
     /** Whether a relay that may exist forwards to {@code port}, which must then not be given to anything else. */
     public boolean targetsPort(int port) {
-        return placements.all().stream().anyMatch(placement -> placement.relay().targetPort() == port);
+        return placements.all().stream().flatMap(placement -> placement.relay().forwards().stream())
+                .anyMatch(forward -> forward.targetPort() == port);
     }
 
     /** The address the endpoint is served at, while a relay serves it. */

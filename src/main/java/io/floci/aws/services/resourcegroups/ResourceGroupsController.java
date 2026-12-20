@@ -1,9 +1,7 @@
 package io.floci.aws.services.resourcegroups;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.services.resourcegroups.model.ResourceGroup;
@@ -12,17 +10,22 @@ import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 @Path(ResourceGroupsRouteFilter.INTERNAL_PREFIX)
 @Consumes(MediaType.APPLICATION_JSON)
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 public class ResourceGroupsController {
     private final ResourceGroupsService service;
     private final RegionResolver regions;
@@ -42,8 +45,48 @@ public class ResourceGroupsController {
     @Path("/groups")
     public Response createGroup(@Context HttpHeaders headers, String body) {
         ResourceGroup group = service.create(regions.resolveRegion(headers), context.getAccountId(), parse(body));
-        return Response.ok(Map.of("Group", groupMetadata(group), "Tags", group.tags(),
-                "GroupConfiguration", Map.of("Configuration", group.configuration(), "Status", "UPDATE_COMPLETE"))).build();
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("Group", groupMetadata(group));
+        response.put("Tags", group.tags());
+        if (group.resourceQuery() != null) {
+            response.put("ResourceQuery", group.resourceQuery());
+        } else {
+            response.put("GroupConfiguration",
+                    Map.of("Configuration", group.configuration(), "Status", "UPDATE_COMPLETE"));
+        }
+        return Response.ok(response).build();
+    }
+
+    @POST
+    @Path("/groups-list")
+    public Response listGroups(@Context HttpHeaders headers, @QueryParam("maxResults") String maxResults,
+                               @QueryParam("nextToken") String nextToken, String body) {
+        ResourceGroupsService.GroupPage page = service.groups(regions.resolveRegion(headers), context.getAccountId(),
+                parse(body), maxResults, nextToken);
+        List<Map<String, Object>> identifiers = page.groups().stream().map(group -> {
+            Map<String, Object> identifier = new LinkedHashMap<>();
+            identifier.put("GroupName", group.name());
+            identifier.put("GroupArn", group.arn());
+            if (group.description() != null) {
+                identifier.put("Description", group.description());
+            }
+            return identifier;
+        }).toList();
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("GroupIdentifiers", identifiers);
+        response.put("Groups", page.groups().stream().map(this::groupMetadata).toList());
+        if (page.nextToken() != null) {
+            response.put("NextToken", page.nextToken());
+        }
+        return Response.ok(response).build();
+    }
+
+    @POST
+    @Path("/get-group-query")
+    public Response getGroupQuery(@Context HttpHeaders headers, String body) {
+        ResourceGroup group = service.query(regions.resolveRegion(headers), context.getAccountId(), parse(body));
+        return Response.ok(Map.of("GroupQuery",
+                Map.of("GroupName", group.name(), "ResourceQuery", group.resourceQuery()))).build();
     }
 
     @POST
@@ -84,8 +127,8 @@ public class ResourceGroupsController {
 
     private JsonNode parse(String body) {
         try {
-            return mapper.readTree(body == null ? "{}" : body);
-        } catch (JsonProcessingException error) {
+            return mapper.readTree(body == null || body.isBlank() ? "{}" : body);
+        } catch (JacksonException error) {
             throw new AwsException("BadRequestException", "The request must contain a JSON object.", 400);
         }
     }

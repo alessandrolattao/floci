@@ -1,8 +1,8 @@
 package io.floci.aws.services.ssm;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JsonNumberCoercion;
+import tools.jackson.databind.JsonNode;
 
 final class SsmJsonDeserialization {
     private SsmJsonDeserialization() {
@@ -18,11 +18,22 @@ final class SsmJsonDeserialization {
         return JsonNumberCoercion.truncateAndClampToInt(node);
     }
 
+    /** A string member, or null when absent; any other JSON type fails to deserialize, as on AWS. */
+    static String optionalString(JsonNode node) {
+        if (node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        if (!node.isString()) {
+            throw serializationException(node, "a String");
+        }
+        return node.stringValue(null);
+    }
+
     static AwsException serializationException(JsonNode node, String targetDescription) {
         String token = switch (node.getNodeType()) {
             case STRING -> "STRING_VALUE";
             case NUMBER -> "NUMBER_VALUE";
-            case BOOLEAN -> node.booleanValue() ? "TRUE_VALUE" : "FALSE_VALUE";
+            case BOOLEAN -> node.booleanValue(false) ? "TRUE_VALUE" : "FALSE_VALUE";
             default -> node.getNodeType().name();
         };
         String message = switch (node.getNodeType()) {

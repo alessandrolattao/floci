@@ -1,9 +1,8 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.lambdaweb.LambdaWebService;
@@ -14,6 +13,9 @@ import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.mockito.ArgumentCaptor;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Instant;
 import java.util.HashMap;
@@ -52,7 +54,7 @@ class LambdaWebCfnProvisionerTest {
 
     private final LambdaWebService service = mock(LambdaWebService.class);
     private final LambdaWebCfnProvisioner provisioner = new LambdaWebCfnProvisioner(service);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private final CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
 
     private ProvisionContext ctx(String priorPhysicalId) {
@@ -62,7 +64,7 @@ class LambdaWebCfnProvisionerTest {
     private ProvisionContext ctx(String priorPhysicalId, JsonNode priorProperties) {
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null ? null : node.asText();
+            return node == null ? null : JsonNodes.asText(node);
         });
         when(engine.resolveNode(any())).thenAnswer(inv -> inv.getArgument(0));
         when(engine.resolveNodeOmittingNoValue(any())).thenAnswer(inv -> inv.getArgument(0));
@@ -170,8 +172,7 @@ class LambdaWebCfnProvisionerTest {
         ObjectNode props = mapper.createObjectNode().put("FunctionName", "app");
         props.putArray("Tags").addObject().put("Key", "team").put("Value", "web");
 
-        StackResource r = updateOf(prior);
-        provisioner.provision(r, props, ctx(FN_ARN));
+        StackResource r = ProvisionContexts.provisionUpdate(provisioner, prior, props, ctx(FN_ARN));
 
         verify(service).replaceTags(REGION, "app", Map.of("team", "web"));
         verify(service, never()).createFunctionShell(anyString(), anyString(), any());
@@ -183,6 +184,29 @@ class LambdaWebCfnProvisionerTest {
         assertTrue(provisioner.rollbackUpdate(r));
         verify(service).replaceTags(REGION, FN_ARN, Map.of("env", "prod"));
         assertFalse(r.getAttributes().containsKey(CfnRollback.LAMBDA_WEB_UPDATE_SNAPSHOT_ATTR));
+    }
+
+    @Test
+    void aCommittedTagUpdateLeavesNoSnapshotForALaterRollback() {
+        WebFunction fn = function(FN_ARN);
+        fn.tags.put("env", "prod");
+        when(service.getFunction(REGION, "app")).thenReturn(fn);
+        WebFunction retagged = function(FN_ARN);
+        retagged.tags.put("team", "web");
+        when(service.replaceTags(REGION, "app", Map.of("team", "web"))).thenReturn(retagged);
+        StackResource prior = resource(LambdaWebCfnProvisioner.FUNCTION);
+        prior.setPhysicalId(FN_ARN);
+        ObjectNode props = mapper.createObjectNode().put("FunctionName", "app");
+        props.putArray("Tags").addObject().put("Key", "team").put("Value", "web");
+        StackResource r = updateOf(prior);
+        provisioner.provision(r, props, ctx(FN_ARN));
+
+        provisioner.completeUpdate(r);
+
+        assertFalse(r.getAttributes().containsKey(CfnRollback.LAMBDA_WEB_UPDATE_SNAPSHOT_ATTR));
+        assertFalse(provisioner.rollbackUpdate(r),
+                "the commit spent the snapshot, so a later rollback has nothing to undo");
+        verify(service, never()).replaceTags(REGION, FN_ARN, Map.of("env", "prod"));
     }
 
     @Test
@@ -212,7 +236,8 @@ class LambdaWebCfnProvisionerTest {
         StackResource r = resource(LambdaWebCfnProvisioner.FUNCTION);
         r.setPhysicalId(FN_ARN);
 
-        provisioner.provision(r, mapper.createObjectNode().put("FunctionName", "app2"), ctx(FN_ARN));
+        r = ProvisionContexts.provisionUpdate(provisioner, r,
+                mapper.createObjectNode().put("FunctionName", "app2"), ctx(FN_ARN));
 
         assertEquals("arn:aws:lambda:us-east-1:000000000000:web-function/app2", r.getPhysicalId());
         assertTrue(provisioner.hasReplacementUpdate(r));
@@ -243,7 +268,7 @@ class LambdaWebCfnProvisionerTest {
         verify(service).createEndpoint(eq(REGION), eq("app"), endpoint.capture());
         assertEquals(100, endpoint.getValue().path("revisionWeights").get(0).path("weight").intValue());
         assertEquals(4, endpoint.getValue().path("scalingConfig").path("maxEnvironments").intValue());
-        assertTrue(endpoint.getValue().path("throttleConfig").path("rateLimit").isTextual(),
+        assertTrue(endpoint.getValue().path("throttleConfig").path("rateLimit").isString(),
                 "text that is not an integer is left for the service to reject");
     }
 
@@ -259,12 +284,12 @@ class LambdaWebCfnProvisionerTest {
         ArgumentCaptor<JsonNode> request = ArgumentCaptor.forClass(JsonNode.class);
         verify(service).createRevision(eq(REGION), eq("app"), request.capture());
         JsonNode sent = request.getValue();
-        assertEquals("code", sent.path("buildConfig").path("codeConfig").path("s3Object").path("bucket").asText());
-        assertEquals("nodejs24.x", sent.path("buildConfig").path("runtimeConfig").path("runtime").asText());
+        assertEquals("code", sent.path("buildConfig").path("codeConfig").path("s3Object").path("bucket").asString());
+        assertEquals("nodejs24.x", sent.path("buildConfig").path("runtimeConfig").path("runtime").asString());
         assertEquals(45, sent.path("serviceConfig").path("timeoutSeconds").asInt());
-        assertEquals("2", sent.path("serviceConfig").path("environmentVariables").path("APP_VERSION").asText(),
+        assertEquals("2", sent.path("serviceConfig").path("environmentVariables").path("APP_VERSION").asString(),
                 "environment variable keys are the user's own and are not lowered");
-        assertEquals("first", sent.path("description").asText());
+        assertEquals("first", sent.path("description").asString());
         assertFalse(sent.has("functionName"));
         assertEquals(FN_ARN + "/revision/rev-aaaaa", r.getPhysicalId());
         assertEquals(REVISION_ATTRIBUTES, r.getAttributes().keySet());
@@ -298,8 +323,8 @@ class LambdaWebCfnProvisionerTest {
         StackResource prior = resource(LambdaWebCfnProvisioner.REVISION);
         prior.setPhysicalId(existing.revisionArn);
 
-        StackResource r = updateOf(prior);
-        provisioner.provision(r, revisionProps(), ctx(existing.revisionArn));
+        StackResource r = ProvisionContexts.provisionUpdate(provisioner, prior, revisionProps(),
+                ctx(existing.revisionArn));
 
         verify(service, never()).createRevision(anyString(), anyString(), any());
         assertEquals(existing.revisionArn, r.getPhysicalId());
@@ -317,8 +342,8 @@ class LambdaWebCfnProvisionerTest {
         prior.setPhysicalId(existing.revisionArn);
         prior.getAttributes().put("RevisionId", "rev-aaaaa");
 
-        StackResource r = updateOf(prior);
-        provisioner.provision(r, revisionProps(), ctx(existing.revisionArn));
+        StackResource r = ProvisionContexts.provisionUpdate(provisioner, prior, revisionProps(),
+                ctx(existing.revisionArn));
 
         assertEquals(FN_ARN + "/revision/rev-bbbbb", r.getPhysicalId());
         assertTrue(provisioner.hasReplacementUpdate(r));
@@ -335,7 +360,8 @@ class LambdaWebCfnProvisionerTest {
         StackResource r = resource(LambdaWebCfnProvisioner.REVISION);
         r.setPhysicalId(existing.revisionArn);
 
-        provisioner.provision(r, revisionProps().put("FunctionName", "other"), ctx(existing.revisionArn));
+        r = ProvisionContexts.provisionUpdate(provisioner, r,
+                revisionProps().put("FunctionName", "other"), ctx(existing.revisionArn));
 
         verify(service).createRevision(eq(REGION), eq("other"), any());
         assertTrue(provisioner.hasReplacementUpdate(r));
@@ -364,11 +390,11 @@ class LambdaWebCfnProvisionerTest {
         ArgumentCaptor<JsonNode> request = ArgumentCaptor.forClass(JsonNode.class);
         verify(service).createEndpoint(eq(REGION), eq("app"), request.capture());
         JsonNode sent = request.getValue();
-        assertEquals("prod", sent.path("endpointName").asText());
-        assertEquals("IamAuth", sent.path("authType").asText());
-        assertEquals("rev-aaaaa", sent.path("revisionWeights").get(0).path("revisionId").asText());
+        assertEquals("prod", sent.path("endpointName").asString());
+        assertEquals("IamAuth", sent.path("authType").asString());
+        assertEquals("rev-aaaaa", sent.path("revisionWeights").get(0).path("revisionId").asString());
         assertEquals(100, sent.path("revisionWeights").get(0).path("weight").asInt());
-        assertEquals("us-west-2", sent.path("regions").get(0).asText());
+        assertEquals("us-west-2", sent.path("regions").get(0).asString());
         assertEquals(FN_ARN + "/endpoint/prod", r.getPhysicalId());
         assertEquals(ENDPOINT_ATTRIBUTES, r.getAttributes().keySet());
         assertEquals("abc.001.lambda-web.us-east-1.localhost:4566", r.getAttributes().get("DomainName"));
@@ -400,7 +426,7 @@ class LambdaWebCfnProvisionerTest {
                 + "}", provisioner.attributeValue(LambdaWebCfnProvisioner.ENDPOINT, "RegionalEndpoints",
                 r.getAttributes().get("RegionalEndpoints")).toString());
         assertEquals("Active", provisioner.attributeValue(LambdaWebCfnProvisioner.ENDPOINT, "State",
-                r.getAttributes().get("State")).textValue());
+                r.getAttributes().get("State")).stringValue());
     }
 
     @Test
@@ -417,11 +443,11 @@ class LambdaWebCfnProvisionerTest {
         StackResource r = resource(LambdaWebCfnProvisioner.ENDPOINT);
         r.setPhysicalId(existing.endpointArn);
 
-        provisioner.provision(r, endpointProps("HomeRegion"), ctx(existing.endpointArn));
+        r = ProvisionContexts.provisionUpdate(provisioner, r, endpointProps("HomeRegion"), ctx(existing.endpointArn));
 
         ArgumentCaptor<JsonNode> patch = ArgumentCaptor.forClass(JsonNode.class);
         verify(service).updateEndpoint(eq(REGION), eq("app"), eq("prod"), patch.capture());
-        assertEquals("IamAuth", patch.getValue().path("authType").asText());
+        assertEquals("IamAuth", patch.getValue().path("authType").asString());
         assertFalse(patch.getValue().has("endpointType"));
         assertFalse(patch.getValue().has("scalingConfig"), "a config the stack never declared is left alone");
         assertFalse(patch.getValue().has("throttleConfig"));
@@ -444,13 +470,13 @@ class LambdaWebCfnProvisionerTest {
         assertTrue(provisioner.rollbackUpdate(r));
         assertEquals("ApplicationManaged", provisioner.attributeValue(LambdaWebCfnProvisioner.ENDPOINT,
                 "RegionalEndpoints", r.getAttributes().get("RegionalEndpoints")).path("us-east-1").path("AuthType")
-                .textValue(), "the restored endpoint's regional block");
+                .stringValue(), "the restored endpoint's regional block");
         ArgumentCaptor<JsonNode> restored = ArgumentCaptor.forClass(JsonNode.class);
         verify(service).updateEndpoint(eq(REGION), eq(FN_ARN), eq("prod"), restored.capture());
-        assertEquals("ApplicationManaged", restored.getValue().path("authType").asText());
-        assertEquals("LatestRevision", restored.getValue().path("autoDeploymentMode").asText());
+        assertEquals("ApplicationManaged", restored.getValue().path("authType").asString());
+        assertEquals("LatestRevision", restored.getValue().path("autoDeploymentMode").asString());
         assertFalse(restored.getValue().has("revisionWeights"));
-        assertEquals("", restored.getValue().path("description").asText());
+        assertEquals("", restored.getValue().path("description").asString());
         assertTrue(restored.getValue().path("scalingConfig").isEmpty());
         assertTrue(restored.getValue().path("throttleConfig").isEmpty());
         assertFalse(r.getAttributes().containsKey(CfnRollback.LAMBDA_WEB_UPDATE_SNAPSHOT_ATTR));
@@ -475,7 +501,7 @@ class LambdaWebCfnProvisionerTest {
         verify(service).updateEndpoint(eq(REGION), eq("app"), eq("prod"), patch.capture());
         assertTrue(patch.getValue().path("scalingConfig").isObject() && patch.getValue().path("scalingConfig").isEmpty());
         assertTrue(patch.getValue().path("throttleConfig").isObject() && patch.getValue().path("throttleConfig").isEmpty());
-        assertEquals("", patch.getValue().path("description").asText());
+        assertEquals("", patch.getValue().path("description").asString());
     }
 
     @Test
@@ -508,7 +534,8 @@ class LambdaWebCfnProvisionerTest {
         r.getAttributes().put("UpdateStatus", "Successful");
         r.getAttributes().put("UpdateStatusReason", "The endpoint is updated.");
 
-        provisioner.provision(r, endpointProps("HomeRegion").put("EndpointName", "prod2"), ctx(existing.endpointArn));
+        r = ProvisionContexts.provisionUpdate(provisioner, r,
+                endpointProps("HomeRegion").put("EndpointName", "prod2"), ctx(existing.endpointArn));
 
         assertEquals(FN_ARN + "/endpoint/prod2", r.getPhysicalId());
         assertTrue(provisioner.hasReplacementUpdate(r));
@@ -530,7 +557,8 @@ class LambdaWebCfnProvisionerTest {
         StackResource r = resource(LambdaWebCfnProvisioner.ENDPOINT);
         r.setPhysicalId(existing.endpointArn);
 
-        provisioner.provision(r, endpointProps("HomeRegion").put("FunctionName", "other"), ctx(existing.endpointArn));
+        r = ProvisionContexts.provisionUpdate(provisioner, r,
+                endpointProps("HomeRegion").put("FunctionName", "other"), ctx(existing.endpointArn));
 
         verify(service, never()).updateEndpoint(anyString(), anyString(), anyString(), any());
         assertEquals(OTHER_FN_ARN + "/endpoint/prod", r.getPhysicalId());

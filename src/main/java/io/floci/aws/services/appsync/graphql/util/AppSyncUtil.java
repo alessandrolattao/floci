@@ -1,10 +1,13 @@
 package io.floci.aws.services.appsync.graphql.util;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.vtl.VtlUtilFunctions;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
-import java.util.*;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 public class AppSyncUtil {
@@ -85,7 +88,7 @@ public class AppSyncUtil {
                 return objectMapper.writeValueAsString(filtered);
             }
             return objectMapper.writeValueAsString(o);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             return "null";
         }
     }

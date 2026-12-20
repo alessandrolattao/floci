@@ -1,24 +1,17 @@
 package io.floci.aws.services.eks;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.dns.DnsClientVpcSource.ClientVpc;
 import io.floci.aws.core.common.docker.ContainerBuilder;
-import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerExec;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
-import io.floci.aws.core.common.docker.DockerHostResolver;
 import io.floci.aws.core.common.docker.PortAllocator;
+import io.floci.aws.core.common.docker.UserDataPipeline;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.PersistentStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.autoscaling.AutoScalingService;
 import io.floci.aws.services.ec2.AmiImageResolver;
@@ -26,12 +19,18 @@ import io.floci.aws.services.ec2.Ec2ContainerManager;
 import io.floci.aws.services.ec2.Ec2ImageCatalog;
 import io.floci.aws.services.ec2.Ec2InstanceTypeCatalog;
 import io.floci.aws.services.ec2.Ec2Service;
+import io.floci.aws.services.ec2.VpcRouters;
 import io.floci.aws.services.ec2.model.Instance;
 import io.floci.aws.services.ec2.model.LaunchTemplate;
 import io.floci.aws.services.ec2.model.LaunchTemplateData;
+import io.floci.aws.services.ec2.model.RouteTable;
 import io.floci.aws.services.ec2.model.SecurityGroup;
+import io.floci.aws.services.ec2.model.Subnet;
 import io.floci.aws.services.ec2.model.Tag;
 import io.floci.aws.services.ec2.model.Vpc;
+import io.floci.aws.services.ec2.model.VpcPeeringConnection;
+import io.floci.aws.services.ec2.net.Cidr4;
+import io.floci.aws.services.ec2.net.VpcRoutes;
 import io.floci.aws.services.ec2.portforward.Ec2PortForwardManager;
 import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.eks.model.AccessConfig;
@@ -64,6 +63,11 @@ import io.floci.aws.services.eks.model.UpdateParam;
 import io.floci.aws.services.eks.model.UpgradePolicy;
 import io.floci.aws.testing.ParallelLocks;
 import io.floci.aws.testing.ThreadStates;
+import io.floci.core.docker.ContainerDetector;
+import io.floci.core.docker.DockerHostResolver;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageBackend;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -72,14 +76,19 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.EnumSet;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -93,12 +102,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import static io.floci.aws.testing.ThreadStates.awaitBlockedOrTerminated;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -110,6 +123,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -145,7 +159,7 @@ class EksServiceTest {
                 "2", new LaunchTemplateData());
         regionResolver = new RegionResolver("us-east-1", "000000000000");
         eksService = new EksService(storageFactory, config, regionResolver, clusterManager, ec2Service,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class));
     }
 
@@ -250,10 +264,297 @@ class EksServiceTest {
         eksService.createCluster(clusterRequest);
     }
 
+    /**
+     * A caller in a VPC peered with the cluster's is given the private endpoint only while the routes Floci programs
+     * carry its traffic to the node and back: the caller is an EC2 instance whose most specific route to the node goes
+     * to a peering connection's router, and the node's most specific route back, from the tables of every subnet of
+     * the cluster, goes to the same connection's router on the cluster's VPC network.
+     */
+    @Test
+    void aPeeredCallerReachesTheNodeOnlyWhileBothWaysRouteThroughTheSameConnection() {
+        String region = "us-east-1";
+        String account = "000000000000";
+        Ec2Service ec2 = spy(realEc2Service());
+        EksClusterManager nodes = mock(EksClusterManager.class);
+        EksService service = routedService(ec2, nodes);
+        Vpc clusterVpc = ec2.createVpc(region, "10.70.0.0/16", false);
+        Vpc callerVpc = ec2.createVpc(region, "10.71.0.0/16", false);
+        Subnet nodeSubnet = ec2.createSubnet(region, clusterVpc.getVpcId(), "10.70.1.0/24", "us-east-1a");
+        Subnet otherClusterSubnet = ec2.createSubnet(region, clusterVpc.getVpcId(), "10.70.2.0/24", "us-east-1b");
+        RouteTable nodeTable = ec2.createRouteTable(region, clusterVpc.getVpcId());
+        ec2.associateRouteTable(region, nodeTable.getRouteTableId(), nodeSubnet.getSubnetId());
+        RouteTable otherTable = ec2.createRouteTable(region, clusterVpc.getVpcId());
+        ec2.associateRouteTable(region, otherTable.getRouteTableId(), otherClusterSubnet.getSubnetId());
+        VpcPeeringConnection pcx = ec2.createVpcPeeringConnection(region, callerVpc.getVpcId(),
+                clusterVpc.getVpcId(), null, null, List.of());
+        String pcxId = pcx.getVpcPeeringConnectionId();
+        ec2.acceptVpcPeeringConnection(region, pcxId);
+        // The connection's router is a container; its address on each VPC's network is given here.
+        doReturn(Optional.of("10.71.255.2")).when(ec2)
+                .vpcPeeringRouterAddress(pcxId, account, region, callerVpc.getVpcId());
+        doReturn(Optional.of("10.70.255.2")).when(ec2)
+                .vpcPeeringRouterAddress(pcxId, account, region, clusterVpc.getVpcId());
+
+        Cluster cluster = clusterWithNode("peered", clusterVpc, "10.70.1.10", nodeSubnet, otherClusterSubnet);
+        ClientVpc caller = new ClientVpc(account, region, callerVpc.getVpcId());
+        String callerAddress = "172.17.0.9";
+        VpcRoutes.Entry toTheCluster = new VpcRoutes.Entry("10.70.0.0/16", "10.71.255.2", null, true);
+
+        // The routes the node holds: none back to the caller's VPC yet.
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of()));
+        // No instance there: an ECS task or anything else Floci programs no routes for.
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        // The instance calls Floci from its bridge address; over the tunnel the node sees its VPC address.
+        Instance instance = callerInstance(ec2, caller, callerAddress, "i-peered", "10.71.1.20");
+        doReturn(Optional.of(List.of(toTheCluster))).when(ec2).programmedRoutesOf(instance);
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress), "no route back");
+
+        // A route back to the bridge address the instance called from wouldn't carry its traffic.
+        ec2.createRoute(region, otherTable.getRouteTableId(), "10.71.0.0/16", null, null, null, null, null, pcxId);
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of(
+                new EksVpcRouteProgramming.VpcRouteEntry("172.17.0.0/16", "10.70.255.2", true))));
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        // Judged by the routes the node holds, not the tables: the node holds the route back.
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of(
+                new EksVpcRouteProgramming.VpcRouteEntry("10.71.0.0/16", "10.70.255.2", true))));
+        assertTrue(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+
+        // Not while the node holds no programmed routes (not programmed yet, or programming off).
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.empty());
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of(
+                new EksVpcRouteProgramming.VpcRouteEntry("10.71.0.0/16", "10.70.255.2", true))));
+
+        // A more specific route of the caller's to something else, or a blackhole, wins.
+        doReturn(Optional.of(List.of(toTheCluster, new VpcRoutes.Entry("10.70.1.0/24", "10.71.0.5", "i-nat"))))
+                .when(ec2).programmedRoutesOf(instance);
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        doReturn(Optional.of(List.of(new VpcRoutes.Entry("10.70.0.0/16", null, null)))).when(ec2).programmedRoutesOf(instance);
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+
+        // A tunnel to a router that isn't this connection's on the caller's network.
+        doReturn(Optional.of(List.of(new VpcRoutes.Entry("10.70.0.0/16", "10.71.255.9", null, true)))).when(ec2).programmedRoutesOf(instance);
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+
+        // Another Region, or the cluster's own VPC, is not a peered caller.
+        doReturn(Optional.of(List.of(toTheCluster))).when(ec2).programmedRoutesOf(instance);
+        assertTrue(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        assertFalse(service.reachesNodeThroughRouter(cluster,
+                new ClientVpc(account, "us-west-2", callerVpc.getVpcId()), callerAddress));
+        assertFalse(service.reachesNodeThroughRouter(cluster,
+                new ClientVpc(account, region, clusterVpc.getVpcId()), callerAddress));
+
+        // A connection whose router isn't on the cluster's network: the node's tunnel isn't to it.
+        doReturn(Optional.empty()).when(ec2).vpcPeeringRouterAddress(pcxId, account, region, clusterVpc.getVpcId());
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        // A blackhole back.
+        doReturn(Optional.of("10.70.255.2")).when(ec2)
+                .vpcPeeringRouterAddress(pcxId, account, region, clusterVpc.getVpcId());
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of(
+                new EksVpcRouteProgramming.VpcRouteEntry("10.71.0.0/16", null, true))));
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+
+        // A connection deleted, whose router is still there until its removal runs: its tunnel is about to go.
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of(
+                new EksVpcRouteProgramming.VpcRouteEntry("10.71.0.0/16", "10.70.255.2", true))));
+        assertTrue(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        ec2.deleteVpcPeeringConnection(region, pcxId);
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+    }
+
+    /**
+     * A caller whose VPC reaches the cluster's through a transit gateway is given the private endpoint only while
+     * both ways go through the gateway's router: the instance's route to the node and the node's route back go to the
+     * router's tunnels on their VPCs' networks, a route of the cluster's VPC goes to the gateway, and the gateway's
+     * route tables carry the instance's traffic to the node and the node's back.
+     */
+    @Test
+    void aCallerReachesTheNodeThroughATransitGatewayOnlyWhileItsRouteTablesCarryBothWays() {
+        String region = "us-east-1";
+        String account = "000000000000";
+        Ec2Service ec2 = spy(realEc2Service());
+        EksClusterManager nodes = mock(EksClusterManager.class);
+        EksService service = routedService(ec2, nodes);
+        Vpc clusterVpc = ec2.createVpc(region, "10.72.0.0/16", false);
+        Vpc callerVpc = ec2.createVpc(region, "10.73.0.0/16", false);
+        Subnet nodeSubnet = ec2.createSubnet(region, clusterVpc.getVpcId(), "10.72.1.0/24", "us-east-1a");
+        Subnet callerSubnet = ec2.createSubnet(region, callerVpc.getVpcId(), "10.73.1.0/24", "us-east-1a");
+        RouteTable nodeTable = ec2.createRouteTable(region, clusterVpc.getVpcId());
+        ec2.associateRouteTable(region, nodeTable.getRouteTableId(), nodeSubnet.getSubnetId());
+        String gateway = ec2.createTransitGateway(region, "hub", null, List.of()).getTransitGatewayId();
+        ec2.createTransitGatewayVpcAttachment(region, gateway, clusterVpc.getVpcId(),
+                List.of(nodeSubnet.getSubnetId()), null, List.of());
+        ec2.createTransitGatewayVpcAttachment(region, gateway, callerVpc.getVpcId(),
+                List.of(callerSubnet.getSubnetId()), null, List.of());
+        // The gateway's router is a container; its address on each VPC's network is given here.
+        doReturn(Optional.of("10.73.255.2")).when(ec2)
+                .transitGatewayRouterAddress(gateway, account, region, callerVpc.getVpcId());
+        doReturn(Optional.of("10.72.255.2")).when(ec2)
+                .transitGatewayRouterAddress(gateway, account, region, clusterVpc.getVpcId());
+        VpcRouters.Side callerSide = new VpcRouters.Side(account, region, callerVpc.getVpcId());
+        VpcRouters.Side clusterSide = new VpcRouters.Side(account, region, clusterVpc.getVpcId());
+        // Asked about the instance's own address and the node's, both ways at once.
+        long instanceAddress = Cidr4.parse("10.73.1.20/32").orElseThrow().network();
+        long nodeAddress = Cidr4.parse("10.72.1.10/32").orElseThrow().network();
+        doReturn(true).when(ec2).transitGatewayCarriesBothWays(gateway, callerSide, instanceAddress, clusterSide,
+                nodeAddress);
+
+        Cluster cluster = clusterWithNode("hub-spoke", clusterVpc, "10.72.1.10", nodeSubnet);
+        ClientVpc caller = new ClientVpc(account, region, callerVpc.getVpcId());
+        String callerAddress = "172.17.0.9";
+        Instance instance = callerInstance(ec2, caller, callerAddress, "i-spoke", "10.73.1.20");
+        doReturn(Optional.of(List.of(new VpcRoutes.Entry("10.72.0.0/16", "10.73.255.2", null, true))))
+                .when(ec2).programmedRoutesOf(instance);
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of(
+                new EksVpcRouteProgramming.VpcRouteEntry("10.73.0.0/16", "10.72.255.2", true))));
+
+        // No route of the cluster's VPC goes to the gateway yet.
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        ec2.createRoute(region, nodeTable.getRouteTableId(), "10.73.0.0/16", null, null, null, null, null, null, null,
+                null, gateway);
+        assertTrue(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+
+        // The gateway's route tables don't carry both ways: the instance's traffic to the node, but not the node's
+        // back, say.
+        doReturn(false).when(ec2).transitGatewayCarriesBothWays(gateway, callerSide, instanceAddress, clusterSide,
+                nodeAddress);
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        doReturn(true).when(ec2).transitGatewayCarriesBothWays(gateway, callerSide, instanceAddress, clusterSide,
+                nodeAddress);
+
+        // The instance's tunnel goes to another router on its network.
+        doReturn(Optional.of(List.of(new VpcRoutes.Entry("10.72.0.0/16", "10.73.255.9", null, true))))
+                .when(ec2).programmedRoutesOf(instance);
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        doReturn(Optional.of(List.of(new VpcRoutes.Entry("10.72.0.0/16", "10.73.255.2", null, true))))
+                .when(ec2).programmedRoutesOf(instance);
+
+        // The gateway's router isn't on the cluster's VPC's network: the node's tunnel isn't to it.
+        doReturn(Optional.empty()).when(ec2)
+                .transitGatewayRouterAddress(gateway, account, region, clusterVpc.getVpcId());
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+    }
+
+    /**
+     * A caller in another Region whose VPC is attached to a transit gateway peered with the cluster's VPC's gateway is
+     * given the private endpoint only while both ways go over the peering: the instance's route to the node goes to
+     * its gateway's router, the node's route back to the cluster's gateway's, a route of each VPC goes to its gateway,
+     * the two gateways' peering attachment is available, and their route tables carry the traffic over it both ways.
+     */
+    @Test
+    void aCallerReachesTheNodeThroughTwoPeeredTransitGatewaysOnlyWhileTheirRouteTablesCarryBothWays() {
+        String region = "us-east-1";
+        String callerRegion = "eu-west-1";
+        String account = "000000000000";
+        Ec2Service ec2 = spy(realEc2Service());
+        EksClusterManager nodes = mock(EksClusterManager.class);
+        EksService service = routedService(ec2, nodes);
+        Vpc clusterVpc = ec2.createVpc(region, "10.74.0.0/16", false);
+        Vpc callerVpc = ec2.createVpc(callerRegion, "10.75.0.0/16", false);
+        Subnet nodeSubnet = ec2.createSubnet(region, clusterVpc.getVpcId(), "10.74.1.0/24", "us-east-1a");
+        Subnet callerSubnet = ec2.createSubnet(callerRegion, callerVpc.getVpcId(), "10.75.1.0/24", "eu-west-1a");
+        RouteTable nodeTable = ec2.createRouteTable(region, clusterVpc.getVpcId());
+        ec2.associateRouteTable(region, nodeTable.getRouteTableId(), nodeSubnet.getSubnetId());
+        RouteTable callerTable = ec2.createRouteTable(callerRegion, callerVpc.getVpcId());
+        ec2.associateRouteTable(callerRegion, callerTable.getRouteTableId(), callerSubnet.getSubnetId());
+        String clusterGateway = ec2.createTransitGateway(region, "spoke", null, List.of()).getTransitGatewayId();
+        String callerGateway = ec2.createTransitGateway(callerRegion, "hub", null, List.of()).getTransitGatewayId();
+        ec2.createTransitGatewayVpcAttachment(region, clusterGateway, clusterVpc.getVpcId(),
+                List.of(nodeSubnet.getSubnetId()), null, List.of());
+        ec2.createTransitGatewayVpcAttachment(callerRegion, callerGateway, callerVpc.getVpcId(),
+                List.of(callerSubnet.getSubnetId()), null, List.of());
+        ec2.createRoute(region, nodeTable.getRouteTableId(), "10.75.0.0/16", null, null, null, null, null, null, null,
+                null, clusterGateway);
+        ec2.createRoute(callerRegion, callerTable.getRouteTableId(), "10.74.0.0/16", null, null, null, null, null,
+                null, null, null, callerGateway);
+        // Each gateway's router is a container; its address on its VPC's network is given here.
+        doReturn(Optional.of("10.75.255.2")).when(ec2)
+                .transitGatewayRouterAddress(callerGateway, account, callerRegion, callerVpc.getVpcId());
+        doReturn(Optional.of("10.74.255.2")).when(ec2)
+                .transitGatewayRouterAddress(clusterGateway, account, region, clusterVpc.getVpcId());
+        VpcRouters.Side callerSide = new VpcRouters.Side(account, callerRegion, callerVpc.getVpcId());
+        VpcRouters.Side clusterSide = new VpcRouters.Side(account, region, clusterVpc.getVpcId());
+        long instanceAddress = Cidr4.parse("10.75.1.20/32").orElseThrow().network();
+        long nodeAddress = Cidr4.parse("10.74.1.10/32").orElseThrow().network();
+
+        Cluster cluster = clusterWithNode("peered-gateways", clusterVpc, "10.74.1.10", nodeSubnet);
+        ClientVpc caller = new ClientVpc(account, callerRegion, callerVpc.getVpcId());
+        String callerAddress = "172.17.0.9";
+        Instance instance = callerInstance(ec2, caller, callerAddress, "i-hub", "10.75.1.20");
+        doReturn(Optional.of(List.of(new VpcRoutes.Entry("10.74.0.0/16", "10.75.255.2", null, true))))
+                .when(ec2).programmedRoutesOf(instance);
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of(
+                new EksVpcRouteProgramming.VpcRouteEntry("10.75.0.0/16", "10.74.255.2", true))));
+
+        // The gateways aren't peered yet.
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        String peering = ec2.createTransitGatewayPeeringAttachment(callerRegion, callerGateway, clusterGateway,
+                account, region, null, List.of()).getTransitGatewayAttachmentId();
+        doReturn(true).when(ec2).transitGatewayCarriesBothWaysOverPeering(callerGateway, callerSide,
+                instanceAddress, peering, clusterGateway, clusterSide, nodeAddress);
+        // Only once the peering is accepted.
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        ec2.acceptTransitGatewayPeeringAttachment(region, peering);
+        assertTrue(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+
+        // The gateways' route tables don't carry both ways over the peering.
+        doReturn(false).when(ec2).transitGatewayCarriesBothWaysOverPeering(callerGateway, callerSide,
+                instanceAddress, peering, clusterGateway, clusterSide, nodeAddress);
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        doReturn(true).when(ec2).transitGatewayCarriesBothWaysOverPeering(callerGateway, callerSide,
+                instanceAddress, peering, clusterGateway, clusterSide, nodeAddress);
+
+        // The node's tunnel back goes to another router on its network.
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of(
+                new EksVpcRouteProgramming.VpcRouteEntry("10.75.0.0/16", "10.74.255.9", true))));
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+        when(nodes.programmedVpcRoutes(cluster)).thenReturn(Optional.of(List.of(
+                new EksVpcRouteProgramming.VpcRouteEntry("10.75.0.0/16", "10.74.255.2", true))));
+
+        // The peering deleted.
+        ec2.deleteTransitGatewayPeeringAttachment(region, peering);
+        assertFalse(service.reachesNodeThroughRouter(cluster, caller, callerAddress));
+    }
+
+    /** A service on {@code ec2} whose cluster nodes are {@code nodes}, to ask which callers reach a node. */
+    private EksService routedService(Ec2Service ec2, EksClusterManager nodes) {
+        return new EksService(storageFactory, testConfig(), regionResolver, nodes, ec2,
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
+                mock(EksPodIdentityAssociationService.class));
+    }
+
+    /** A cluster {@code name} in {@code vpc} on {@code subnets}, whose node is at {@code nodeAddress} in the first. */
+    private static Cluster clusterWithNode(String name, Vpc vpc, String nodeAddress, Subnet... subnets) {
+        Cluster cluster = new Cluster();
+        cluster.setName(name);
+        cluster.setArn("arn:aws:eks:us-east-1:000000000000:cluster/" + name);
+        ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
+        vpcConfig.setVpcId(vpc.getVpcId());
+        vpcConfig.setSubnetIds(Arrays.stream(subnets).map(Subnet::getSubnetId).toList());
+        cluster.setResourcesVpcConfig(vpcConfig);
+        cluster.setNodePrivateIp(nodeAddress);
+        cluster.setNodeSubnetId(subnets[0].getSubnetId());
+        return cluster;
+    }
+
+    /**
+     * The instance {@code instanceId} at {@code vpcAddress} in the caller's VPC, which {@code ec2} finds there when
+     * it calls Floci from {@code callerAddress}.
+     */
+    private static Instance callerInstance(Ec2Service ec2, ClientVpc caller, String callerAddress, String instanceId,
+                                           String vpcAddress) {
+        Instance instance = new Instance();
+        instance.setInstanceId(instanceId);
+        instance.setPrivateIpAddress(vpcAddress);
+        doReturn(Optional.of(instance)).when(ec2)
+                .instanceAt(caller.accountId(), caller.region(), caller.vpcId(), callerAddress);
+        return instance;
+    }
+
     /** A service whose requests are in {@code region}, sharing the EC2 service of {@link #eksService}. */
     private EksService serviceInRegion(String region) {
         return new EksService(storageFactory, testConfig(), new RegionResolver(region, "000000000000"), null,
-                ec2Service, new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                ec2Service, new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class));
     }
 
@@ -323,7 +624,7 @@ class EksServiceTest {
         assertNull(legacy.getIdentity());
 
         EksOidcService oidcService = new EksOidcService(
-                fixedStorageFactory(keyStore), new ObjectMapper());
+                fixedStorageFactory(keyStore), JacksonConfig.jsonMapper());
         EksService restarted = new EksService(fixedStorageFactory(clusterStore), testConfig(),
                 new RegionResolver("us-east-1", "000000000000"), null, null, oidcService,
                 mock(EksAccessEntryService.class), mock(EksPodIdentityAssociationService.class));
@@ -334,6 +635,20 @@ class EksServiceTest {
         String issuer = migrated.getIdentity().getOidc().getIssuer();
         assertTrue(issuer.matches("https://oidc\\.eks\\.us-east-1\\.amazonaws\\.com/id/[A-F0-9]{32}"));
         assertTrue(oidcService.findVerificationKey(issuer).isPresent());
+    }
+
+    @Test
+    void reportingAClusterWithNoModeOrLoggingDefaultsTheResponseNotTheStoredRecord() {
+        Cluster stored = new Cluster();
+        stored.setName("old-cluster");
+        stored.setResourcesVpcConfig(new ResourcesVpcConfig());
+
+        Cluster shown = EksService.withReportedDefaults(stored);
+
+        assertEquals("AWS_MANAGED", shown.getResourcesVpcConfig().getControlPlaneEgressMode());
+        assertNotNull(shown.getLogging());
+        assertNull(stored.getResourcesVpcConfig().getControlPlaneEgressMode());
+        assertNull(stored.getLogging());
     }
 
     @Test
@@ -348,7 +663,7 @@ class EksServiceTest {
         clusterStore.put("eu-legacy-cluster", legacy);
 
         EksOidcService oidcService = new EksOidcService(
-                fixedStorageFactory(keyStore), new ObjectMapper());
+                fixedStorageFactory(keyStore), JacksonConfig.jsonMapper());
         EksService restarted = new EksService(fixedStorageFactory(clusterStore), testConfig(),
                 new RegionResolver("us-east-1", "000000000000"), null, null, oidcService,
                 mock(EksAccessEntryService.class), mock(EksPodIdentityAssociationService.class));
@@ -372,7 +687,7 @@ class EksServiceTest {
         clusterStore.put("existing-cluster", existing);
 
         EksOidcService oidcService = new EksOidcService(
-                fixedStorageFactory(keyStore), new ObjectMapper());
+                fixedStorageFactory(keyStore), JacksonConfig.jsonMapper());
         EksService restarted = new EksService(fixedStorageFactory(clusterStore), testConfig(),
                 new RegionResolver("us-east-1", "000000000000"), null, null, oidcService, mock(EksAccessEntryService.class));
         restarted.init();
@@ -403,7 +718,7 @@ class EksServiceTest {
         clusterStore.putForAccount(otherAccount, "legacy-cluster", legacy);
 
         EksOidcService oidcService = new EksOidcService(
-                fixedStorageFactory(keyStore), new ObjectMapper());
+                fixedStorageFactory(keyStore), JacksonConfig.jsonMapper());
         new EksService(fixedStorageFactory(clusterStore), testConfig(),
                 new RegionResolver("us-east-1", "000000000000"), null, null, oidcService, mock(EksAccessEntryService.class)).init();
 
@@ -421,7 +736,7 @@ class EksServiceTest {
     }
 
     @Test
-    void turningAutoModeOnGivesTheRunningNodeBlockStorageAndReplacesItForLoadBalancingAndAPoolChangeDoesNeither() {
+    void turningAutoModeOnGivesTheRunningNodeBlockStorageAndPodIdentityAndReplacesItForLoadBalancingAndAPoolChangeDoesNone() {
         StorageBackend<String, Cluster> rawClusters = new InMemoryStorage<>();
         AccountAwareStorageBackend<Cluster> clusterStore = new AccountAwareStorageBackend<>(rawClusters, null, "000000000000");
         Cluster running = new Cluster();
@@ -439,7 +754,7 @@ class EksServiceTest {
         EksService service = new EksService(fixedStorageFactory(clusterStore), testConfig(false),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), mock(EksAccessEntryService.class),
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class), addons);
         KubernetesNetworkConfig loadBalancing = new KubernetesNetworkConfig();
         loadBalancing.setElasticLoadBalancing(new ElasticLoadBalancing(true));
@@ -455,6 +770,8 @@ class EksServiceTest {
         // ServiceLB is a k3s server flag, so turning load balancing on replaces the node, which the poller verifies.
         verify(clusterManager).replaceNodeForServiceLb(running);
         assertTrue(running.isFinalizePending());
+        // Auto Mode runs the EKS Pod Identity Agent built in, so turning compute on reaches the node's forward.
+        verify(clusterManager).autoModeComputeTurnedOn(running);
 
         service.updateClusterConfig("auto-running", new UpdateClusterConfigRequest(null, null, null, null, null,
                 new ComputeConfig(true, List.of("general-purpose"), nodeRole),
@@ -462,6 +779,7 @@ class EksServiceTest {
 
         verify(clusterManager, times(1)).applyBlockStorage(anyString(), any());
         verify(clusterManager, times(1)).replaceNodeForServiceLb(any());
+        verify(clusterManager, times(1)).autoModeComputeTurnedOn(any());
 
         KubernetesNetworkConfig off = new KubernetesNetworkConfig();
         off.setElasticLoadBalancing(new ElasticLoadBalancing(false));
@@ -471,6 +789,11 @@ class EksServiceTest {
         verify(clusterManager, times(2)).replaceNodeForServiceLb(running);
         // Each Auto Mode update gives the running node the pools it names, or none once compute is off.
         verify(clusterManager, times(3)).applyCompute(eq("k3s-auto-running"), eq(running));
+        // And sets its control plane taint again, as Auto Mode's nodes may now run its pods, or no longer.
+        verify(clusterManager, times(3)).applyControlPlaneTaint(running, "k3s-auto-running");
+        // Turning it off leaves the address until the node next starts, as a preserved add-on does.
+        verify(clusterManager, times(1)).autoModeComputeTurnedOn(any());
+        verify(clusterManager, never()).podIdentityAgentChanged(any());
     }
 
     /** An authentication change whose node entry failed makes it on the retry the client token returns. */
@@ -492,7 +815,7 @@ class EksServiceTest {
         EksService service = new EksService(fixedStorageFactory(clusterStoreWith(cluster)), testConfig(true),
                 new RegionResolver("us-east-1", "000000000000"), mock(EksClusterManager.class), null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), accessEntries, mock(EksPodIdentityAssociationService.class), addons);
+                        JacksonConfig.jsonMapper()), accessEntries, mock(EksPodIdentityAssociationService.class), addons);
 
         assertThrows(IllegalStateException.class, () -> service.updateClusterConfig("running-cluster", request));
         assertEquals(List.of(recorded), service.updateClusterConfig("running-cluster", request));
@@ -516,7 +839,7 @@ class EksServiceTest {
         EksService service = new EksService(fixedStorageFactory(clusterStoreWith(cluster)), testConfig(true),
                 new RegionResolver("us-east-1", "000000000000"), mock(EksClusterManager.class), null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), accessEntries, mock(EksPodIdentityAssociationService.class), addons);
+                        JacksonConfig.jsonMapper()), accessEntries, mock(EksPodIdentityAssociationService.class), addons);
 
         assertEquals(List.of(recorded), service.updateClusterConfig("running-cluster", request));
 
@@ -528,7 +851,7 @@ class EksServiceTest {
         EksAccessEntryService accessEntries = mock(EksAccessEntryService.class);
         doThrow(new IllegalStateException("entry write failed")).when(accessEntries).ensureAutoModeNodeEntry(any(), any());
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2Service,
-                new EksOidcService(storageFactory, new ObjectMapper()), accessEntries,
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), accessEntries,
                 mock(EksPodIdentityAssociationService.class));
         CreateClusterRequest request = new CreateClusterRequest();
         request.setName("auto-failing");
@@ -552,7 +875,7 @@ class EksServiceTest {
         doThrow(new IllegalStateException("entry write failed")).when(accessEntries).ensureAutoModeNodeEntry(any(), any());
         doThrow(new IllegalStateException("entry cleanup failed")).when(accessEntries).deleteClusterEntries(any());
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2Service,
-                new EksOidcService(storageFactory, new ObjectMapper()), accessEntries,
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), accessEntries,
                 mock(EksPodIdentityAssociationService.class));
         CreateClusterRequest request = new CreateClusterRequest();
         request.setName("auto-failing-twice");
@@ -579,7 +902,7 @@ class EksServiceTest {
         EksService service = new EksService(fixedStorageFactory(clusterStoreWith(cluster)), testConfig(true),
                 new RegionResolver("us-east-1", "000000000000"), mock(EksClusterManager.class), null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), accessEntries);
+                        JacksonConfig.jsonMapper()), accessEntries);
 
         assertThrows(IllegalStateException.class, () -> service.deleteCluster("running-cluster"));
         assertEquals("running-cluster", service.describeCluster("running-cluster").getName());
@@ -619,7 +942,7 @@ class EksServiceTest {
         EksService service = new EksService(fixedStorageFactory(clusterStore), testConfig(false),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), accessEntries, podIdentity, addons);
+                        JacksonConfig.jsonMapper()), accessEntries, podIdentity, addons);
         KubernetesNetworkConfig loadBalancing = new KubernetesNetworkConfig();
         loadBalancing.setElasticLoadBalancing(new ElasticLoadBalancing(true));
 
@@ -650,7 +973,7 @@ class EksServiceTest {
         EksService restarted = new EksService(fixedStorageFactory(clusterStore), testConfig(false),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), mock(EksAccessEntryService.class));
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
         try {
             restarted.init();
 
@@ -690,7 +1013,7 @@ class EksServiceTest {
         EksService restarted = new EksService(fixedStorageFactory(clusterStore), testConfig(false),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), mock(EksAccessEntryService.class));
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
         try {
             restarted.init();
 
@@ -724,7 +1047,7 @@ class EksServiceTest {
         EksService restarted = new EksService(fixedStorageFactory(clusterStore), testConfig(false),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), mock(EksAccessEntryService.class));
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
         try {
             restarted.init();
 
@@ -753,7 +1076,7 @@ class EksServiceTest {
         EksService restarted = new EksService(fixedStorageFactory(clusterStore), testConfig(false),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), mock(EksAccessEntryService.class));
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
         try {
             restarted.init();
 
@@ -780,7 +1103,7 @@ class EksServiceTest {
         EksService restarted = new EksService(fixedStorageFactory(clusterStore), testConfig(false),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), mock(EksAccessEntryService.class));
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
         try {
             restarted.init();
 
@@ -930,7 +1253,7 @@ class EksServiceTest {
         EksService service = new EksService(fixedStorageFactory(clusterStore), testConfig(false, false),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, ec2,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), mock(EksAccessEntryService.class));
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         service.deleteCluster(cluster.getName());
 
@@ -955,6 +1278,26 @@ class EksServiceTest {
         return clusterStore;
     }
 
+    /**
+     * A stack's {@code Endpoint} is the endpoint name while the manager gives it to every caller, and the endpoint
+     * published on the Docker host otherwise, or without a manager (EKS mocked).
+     */
+    @Test
+    void theStackEndpointIsTheEndpointNameWhileEveryCallerIsGivenIt() {
+        Cluster cluster = new Cluster();
+        cluster.setName("named");
+        cluster.setArn("arn:aws:eks:us-east-1:000000000000:cluster/named");
+        cluster.setEndpoint("https://localhost:6440");
+        EksClusterManager clusterManager = mock(EksClusterManager.class);
+        EksService service = serviceWithCluster(cluster, clusterManager, false);
+
+        assertEquals("https://localhost:6440", service.stackEndpoint(cluster));
+        when(clusterManager.endpointNameForEveryCaller(cluster))
+                .thenReturn(Optional.of("https://ABC.gr7.us-east-1.eks.amazonaws.com"));
+        assertEquals("https://ABC.gr7.us-east-1.eks.amazonaws.com", service.stackEndpoint(cluster));
+        assertEquals("https://localhost:6440", serviceWithCluster(cluster, null, false).stackEndpoint(cluster));
+    }
+
     private EksService serviceWithCluster(Cluster cluster, EksClusterManager clusterManager,
             boolean keepRunningOnShutdown) {
         return serviceWithCluster(cluster, clusterManager, keepRunningOnShutdown, null);
@@ -977,7 +1320,7 @@ class EksServiceTest {
         return new EksService(fixedStorageFactory(clusterStore), testConfig(false, keepRunningOnShutdown),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, ec2,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), mock(EksAccessEntryService.class), null, null, null,
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class), null, null, null,
                 autoModeCleanups);
     }
 
@@ -1064,13 +1407,13 @@ class EksServiceTest {
         EksService before = persistentEksService(directory, null);
         CreateClusterRequest original = clusterRequest("persisted-token-cluster");
         original.setClientRequestToken("persisted-token");
-        ObjectNode rawRequest = new ObjectMapper().createObjectNode().put("deletionProtection", true);
+        ObjectNode rawRequest = JacksonConfig.jsonMapper().createObjectNode().put("deletionProtection", true);
         Cluster created = before.createCluster(original, rawRequest);
 
         EksService after = persistentEksService(directory, null);
         CreateClusterRequest retry = clusterRequest("persisted-token-cluster");
         retry.setClientRequestToken("persisted-token");
-        ObjectNode rawRetry = new ObjectMapper().createObjectNode().put("deletionProtection", true);
+        ObjectNode rawRetry = JacksonConfig.jsonMapper().createObjectNode().put("deletionProtection", true);
         Cluster retried = after.createCluster(retry, rawRetry);
 
         assertEquals(created.getArn(), retried.getArn());
@@ -1148,7 +1491,7 @@ class EksServiceTest {
         };
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, realEc2Service(),
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of("subnet-1", "subnet-2"));
@@ -1175,7 +1518,7 @@ class EksServiceTest {
         };
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, realEc2Service(),
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"),
@@ -1210,7 +1553,7 @@ class EksServiceTest {
         };
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                realEc2Service(), new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                realEc2Service(), new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"),
@@ -1240,7 +1583,7 @@ class EksServiceTest {
         };
         RegionResolver regionResolver = new RegionResolver("eu-west-2", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                realEc2Service(), new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                realEc2Service(), new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of(Ec2Service.defaultSubnetId("eu-west-2", "a", "000000000000")));
@@ -1287,7 +1630,7 @@ class EksServiceTest {
         // The request is for eu-west-2, where that subnet does not exist.
         RegionResolver regionResolver = new RegionResolver("eu-west-2", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                ec2Service, new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of(usEastOnlySubnet));
@@ -1343,6 +1686,28 @@ class EksServiceTest {
     }
 
     @Test
+    void listClustersAcceptsBlankAndLowercaseAllIncludeAndRefusesOtherValues() {
+        eksService.createCluster(clusterRequest("cluster-include"));
+
+        assertEquals(List.of("cluster-include"), eksService.listClusters(null, null, null).items());
+        assertEquals(List.of("cluster-include"), eksService.listClusters(null, null, List.of()).items());
+        assertEquals(List.of("cluster-include"), eksService.listClusters(null, null, List.of("")).items());
+        assertEquals(List.of("cluster-include"), eksService.listClusters(null, null, List.of("all")).items());
+
+        for (List<String> invalid : List.of(
+                List.of("ALL"),
+                List.of("All"),
+                List.of("external"),
+                List.of("all", "external"),
+                List.of(" "))) {
+            AwsException ex = assertThrows(AwsException.class,
+                    () -> eksService.listClusters(null, null, invalid));
+            assertEquals("InvalidParameterException", ex.getErrorCode());
+            assertEquals(400, ex.getHttpStatus());
+        }
+    }
+
+    @Test
     void deleteCluster() {
         CreateClusterRequest req = new CreateClusterRequest();
         req.setName("to-delete");
@@ -1354,13 +1719,39 @@ class EksServiceTest {
         assertTrue(eksService.listClusters().isEmpty());
     }
 
+    /**
+     * EKS's default publicAccessCidrs is 0.0.0.0/0 "and additionally ::/0 for dual-stack IPv6 clusters" (API
+     * reference): a cluster naming none, with or without a resourcesVpcConfig, stores its family's default.
+     */
+    @Test
+    void createClusterStoresTheDefaultPublicAccessCidrsOfItsIpFamily() {
+        for (String family : List.of("ipv4", "ipv6")) {
+            for (boolean withVpcConfig : new boolean[]{false, true}) {
+                CreateClusterRequest create = new CreateClusterRequest();
+                create.setName("default-cidrs-" + family + "-" + withVpcConfig);
+                create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+                create.setKubernetesNetworkConfig(network(family, null));
+                if (withVpcConfig) {
+                    ResourcesVpcConfig vpc = new ResourcesVpcConfig();
+                    vpc.setEndpointPublicAccess(true);
+                    create.setResourcesVpcConfig(vpc);
+                }
+                eksService.createCluster(create);
+
+                assertEquals("ipv6".equals(family) ? List.of("0.0.0.0/0", "::/0") : List.of("0.0.0.0/0"),
+                        eksService.describeCluster(create.getName()).getResourcesVpcConfig().getPublicAccessCidrs(),
+                        create.getName());
+            }
+        }
+    }
+
     @Test
     void updateClusterConfigRefusesBadPublicAccessCidrsOnAnIpv4ClusterAndChangesNothing() {
         EksAddonService addons = mock(EksAddonService.class);
         Update recorded = new Update("u", "Successful", "EndpointAccessUpdate", List.of(), 0, List.of());
         when(addons.recordUpdate(any(), anyString(), any(), any(), any())).thenReturn(recorded);
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2Service,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class), addons);
         CreateClusterRequest create = new CreateClusterRequest();
         create.setName("cidr-cluster");
@@ -1442,10 +1833,345 @@ class EksServiceTest {
     @Test
     void aClusterStoredBeforeFlociKeptTheUpgradePolicyReportsExtendedSupport() throws Exception {
         // AWS gave existing clusters extended support too.
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         Cluster stored = mapper.readValue("{\"name\":\"old\"}", Cluster.class);
 
-        assertEquals("EXTENDED", mapper.valueToTree(stored).path("upgradePolicy").path("supportType").asText());
+        assertEquals("EXTENDED", mapper.valueToTree(stored).path("upgradePolicy").path("supportType").asString());
+    }
+
+    private EksService serviceRecordingUpdates(EksAddonService addons) {
+        when(addons.recordUpdate(any(), anyString(), any(), any(), any())).thenReturn(
+                new Update("u", "Successful", "VpcConfigUpdate", List.of(), 0, List.of()));
+        return new EksService(storageFactory, testConfig(), regionResolver, null, ec2Service,
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
+                mock(EksPodIdentityAssociationService.class), addons);
+    }
+
+    private static String defaultSubnet(String zone) {
+        return Ec2Service.defaultSubnetId("us-east-1", zone, "000000000000");
+    }
+
+    private static UpdateClusterConfigRequest vpcUpdate(ResourcesVpcConfig vpc) {
+        return new UpdateClusterConfigRequest(vpc, null, null, null, null);
+    }
+
+    @Test
+    void aClusterNotHeldIsReportedWithAFullStop() {
+        AwsException e = assertThrows(AwsException.class, () -> eksService.describeCluster("no-such-cluster"));
+        assertEquals("No cluster found for name: no-such-cluster.", e.getMessage());
+        e = assertThrows(AwsException.class, () -> eksService.updateClusterConfig("no-such-cluster",
+                new UpdateClusterConfigRequest(null, null, null, new UpgradePolicy("EXTENDED"), null)));
+        assertEquals("No cluster found for name: no-such-cluster.", e.getMessage());
+    }
+
+    @Test
+    void createClusterKeepsTheControlPlaneEgressModeAndReportsAwsManagedWhenNoneWasGiven() {
+        CreateClusterRequest plain = new CreateClusterRequest();
+        plain.setName("egress-default");
+        plain.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        assertEquals("AWS_MANAGED", eksService.createCluster(plain).getResourcesVpcConfig().getControlPlaneEgressMode());
+
+        ResourcesVpcConfig vpc = new ResourcesVpcConfig();
+        vpc.setControlPlaneEgressMode("CUSTOMER_ISOLATED");
+        CreateClusterRequest isolated = new CreateClusterRequest();
+        isolated.setName("egress-isolated");
+        isolated.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        isolated.setResourcesVpcConfig(vpc);
+        eksService.createCluster(isolated);
+        assertEquals("CUSTOMER_ISOLATED",
+                eksService.describeCluster("egress-isolated").getResourcesVpcConfig().getControlPlaneEgressMode());
+    }
+
+    @Test
+    void aControlPlaneEgressModeOutsideTheModelledSetIsRefusedOnCreateAndUpdate() {
+        ResourcesVpcConfig vpc = new ResourcesVpcConfig();
+        vpc.setControlPlaneEgressMode("PUBLIC");
+        CreateClusterRequest bad = new CreateClusterRequest();
+        bad.setName("egress-bad");
+        bad.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        bad.setResourcesVpcConfig(vpc);
+        assertEquals("InvalidParameterException",
+                assertThrows(AwsException.class, () -> eksService.createCluster(bad)).getErrorCode());
+
+        CreateClusterRequest ok = new CreateClusterRequest();
+        ok.setName("egress-ok");
+        ok.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        eksService.createCluster(ok);
+        AwsException e = assertThrows(AwsException.class, () -> eksService.updateClusterConfig("egress-ok",
+                vpcUpdate(vpc)));
+        assertEquals("InvalidParameterException", e.getErrorCode());
+        assertTrue(e.getMessage().contains("controlPlaneEgressMode"), e.getMessage());
+    }
+
+    @Test
+    void resubmittingTheStoredSubnetsAloneRecordsAVpcConfigUpdate() {
+        EksAddonService addons = mock(EksAddonService.class);
+        EksService service = serviceRecordingUpdates(addons);
+        ResourcesVpcConfig created = new ResourcesVpcConfig();
+        created.setSubnetIds(List.of(defaultSubnet("a"), defaultSubnet("b")));
+        CreateClusterRequest create = new CreateClusterRequest();
+        create.setName("vpc-same");
+        create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        create.setResourcesVpcConfig(created);
+        service.createCluster(create);
+
+        ResourcesVpcConfig same = new ResourcesVpcConfig();
+        same.setSubnetIds(List.of(defaultSubnet("a"), defaultSubnet("b")));
+        service.updateClusterConfig("vpc-same", vpcUpdate(same));
+        verify(addons).recordUpdate(any(), eq("VpcConfigUpdate"), any(), any(), any());
+    }
+
+    @Test
+    void resubmittedSubnetsWithAnEndpointChangeAreTwoTypesOfUpdate() {
+        EksAddonService addons = mock(EksAddonService.class);
+        EksService service = serviceRecordingUpdates(addons);
+        ResourcesVpcConfig created = new ResourcesVpcConfig();
+        created.setSubnetIds(List.of(defaultSubnet("a"), defaultSubnet("b")));
+        CreateClusterRequest create = new CreateClusterRequest();
+        create.setName("vpc-mixed");
+        create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        create.setResourcesVpcConfig(created);
+        service.createCluster(create);
+
+        ResourcesVpcConfig mixed = new ResourcesVpcConfig();
+        mixed.setSubnetIds(List.of(defaultSubnet("a"), defaultSubnet("b")));
+        mixed.setEndpointPrivateAccess(true);
+        AwsException e = assertThrows(AwsException.class, () -> service.updateClusterConfig("vpc-mixed", vpcUpdate(mixed)));
+        assertEquals("Only one type of update can be allowed.", e.getMessage());
+        verify(addons, never()).recordUpdate(any(), anyString(), any(), any(), any());
+    }
+
+    @Test
+    void reportedClusterIsAwsManagedForAStoredClusterWithoutAnEgressMode() {
+        CreateClusterRequest create = new CreateClusterRequest();
+        create.setName("egress-legacy");
+        create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        eksService.createCluster(create);
+        eksService.describeCluster("egress-legacy").getResourcesVpcConfig().setControlPlaneEgressMode(null);
+
+        Cluster stored = eksService.describeCluster("egress-legacy");
+
+        assertEquals("AWS_MANAGED",
+                EksService.withReportedDefaults(stored).getResourcesVpcConfig().getControlPlaneEgressMode());
+        // Reporting must not write the default onto the live record a concurrent update may be changing.
+        assertNull(eksService.describeCluster("egress-legacy").getResourcesVpcConfig().getControlPlaneEgressMode());
+    }
+
+    /**
+     * The running node, Floci's DNS and its port 443 follow a change of endpoint access (private, public, or the public
+     * access CIDRs), from an update or a stack rollback, with the record as it was saved; a rollback that leaves the
+     * access as it is doesn't reach them.
+     */
+    @Test
+    void theRunningClusterFollowsAChangeOfEndpointAccess() {
+        AccountAwareStorageBackend<Cluster> clusterStore =
+                new AccountAwareStorageBackend<>(new InMemoryStorage<>(), null, "000000000000");
+        Cluster running = new Cluster();
+        running.setName("private-running");
+        running.setArn("arn:aws:eks:us-east-1:000000000000:cluster/private-running");
+        running.setStatus(ClusterStatus.ACTIVE);
+        running.setContainerId("k3s-private-running");
+        running.setResourcesVpcConfig(endpointAccess(true, false));
+        clusterStore.putForAccount("000000000000", EksService.clusterKey("us-east-1", "private-running"), running);
+        EksClusterManager clusterManager = mock(EksClusterManager.class);
+        EksAddonService addons = mock(EksAddonService.class);
+        when(addons.recordUpdate(any(), anyString(), any(), any(), any()))
+                .thenReturn(new Update("u", "Successful", "EndpointAccessUpdate", List.of(), 0, List.of()));
+        EksService service = new EksService(fixedStorageFactory(clusterStore), testConfig(false),
+                new RegionResolver("us-east-1", "000000000000"), clusterManager, null,
+                new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
+                mock(EksPodIdentityAssociationService.class), addons);
+
+        service.updateClusterConfig("private-running", vpcUpdate(endpointAccess(true, true)));
+        verify(clusterManager).endpointAccessChanged(running, true);
+        assertEquals(Boolean.TRUE, running.getResourcesVpcConfig().getEndpointPrivateAccess());
+        // Public access alone: port 443 and the DNS answer read it.
+        service.updateClusterConfig("private-running", vpcUpdate(endpointAccess(false, true)));
+        verify(clusterManager).endpointAccessChanged(running, false);
+        assertEquals(Boolean.FALSE, running.getResourcesVpcConfig().getEndpointPublicAccess());
+
+        service.restoreClusterConfig("private-running", endpointAccess(true, false), null, null, null);
+        verify(clusterManager, times(2)).endpointAccessChanged(running, true);
+        assertEquals(Boolean.FALSE, running.getResourcesVpcConfig().getEndpointPrivateAccess());
+        service.restoreClusterConfig("private-running", endpointAccess(true, false), null, null, null);
+        verify(clusterManager, times(3)).endpointAccessChanged(any(), anyBoolean());
+        // A snapshot without private access names it off, as the stored FALSE does.
+        ResourcesVpcConfig unnamed = endpointAccess(true, false);
+        unnamed.setEndpointPrivateAccess(null);
+        service.restoreClusterConfig("private-running", unnamed, null, null, null);
+        verify(clusterManager, times(3)).endpointAccessChanged(any(), anyBoolean());
+        // The public access CIDRs alone.
+        ResourcesVpcConfig narrowed = endpointAccess(true, false);
+        narrowed.setPublicAccessCidrs(List.of("203.0.113.0/24"));
+        service.restoreClusterConfig("private-running", narrowed, null, null, null);
+        verify(clusterManager, times(2)).endpointAccessChanged(running, false);
+        assertEquals(List.of("203.0.113.0/24"), running.getResourcesVpcConfig().getPublicAccessCidrs());
+    }
+
+    private static ResourcesVpcConfig endpointAccess(boolean publicAccess, boolean privateAccess) {
+        ResourcesVpcConfig vpc = new ResourcesVpcConfig();
+        vpc.setEndpointPublicAccess(publicAccess);
+        vpc.setEndpointPrivateAccess(privateAccess);
+        return vpc;
+    }
+
+    @Test
+    void restoreClusterConfigPutsBackTheSubnetsAndSecurityGroups() {
+        EksService service = serviceRecordingUpdates(mock(EksAddonService.class));
+        ResourcesVpcConfig created = new ResourcesVpcConfig();
+        created.setSubnetIds(List.of(defaultSubnet("a"), defaultSubnet("b")));
+        created.setSecurityGroupIds(List.of("sg-1"));
+        CreateClusterRequest create = new CreateClusterRequest();
+        create.setName("vpc-restore");
+        create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        create.setResourcesVpcConfig(created);
+        service.createCluster(create);
+        ResourcesVpcConfig changed = new ResourcesVpcConfig();
+        changed.setSubnetIds(List.of(defaultSubnet("b"), defaultSubnet("c")));
+        changed.setSecurityGroupIds(List.of("sg-2"));
+        service.updateClusterConfig("vpc-restore", vpcUpdate(changed));
+
+        ResourcesVpcConfig before = new ResourcesVpcConfig();
+        before.setSubnetIds(List.of(defaultSubnet("a"), defaultSubnet("b")));
+        before.setSecurityGroupIds(List.of("sg-1"));
+        service.restoreClusterConfig("vpc-restore", before, null, null, null);
+
+        ResourcesVpcConfig stored = service.describeCluster("vpc-restore").getResourcesVpcConfig();
+        assertEquals(List.of(defaultSubnet("a"), defaultSubnet("b")), stored.getSubnetIds());
+        assertEquals(List.of("sg-1"), stored.getSecurityGroupIds());
+    }
+
+    @Test
+    void anUpdateThatChangesNothingNamedNamesDeletionProtectionAmongWhatIsSupported() {
+        CreateClusterRequest create = new CreateClusterRequest();
+        create.setName("empty-update");
+        create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        eksService.createCluster(create);
+        AwsException e = assertThrows(AwsException.class, () -> eksService.updateClusterConfig("empty-update",
+                new UpdateClusterConfigRequest(null, null, null, null, null)));
+        assertTrue(e.getMessage().contains("deletionProtection"), e.getMessage());
+    }
+
+    @Test
+    void updateClusterConfigAppliesChangedSubnetsAndSecurityGroups() {
+        EksAddonService addons = mock(EksAddonService.class);
+        EksService service = serviceRecordingUpdates(addons);
+        ResourcesVpcConfig created = new ResourcesVpcConfig();
+        created.setSubnetIds(List.of(defaultSubnet("a"), defaultSubnet("b")));
+        created.setSecurityGroupIds(List.of("sg-1"));
+        CreateClusterRequest create = new CreateClusterRequest();
+        create.setName("vpc-update");
+        create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        create.setResourcesVpcConfig(created);
+        service.createCluster(create);
+
+        ResourcesVpcConfig requested = new ResourcesVpcConfig();
+        requested.setSubnetIds(List.of(defaultSubnet("b"), defaultSubnet("c")));
+        requested.setSecurityGroupIds(List.of("sg-2", "sg-3"));
+        service.updateClusterConfig("vpc-update", vpcUpdate(requested));
+
+        verify(addons).recordUpdate(any(), eq("VpcConfigUpdate"), eq(List.of(
+                new UpdateParam("Subnets", "[\"" + defaultSubnet("b") + "\",\"" + defaultSubnet("c") + "\"]"),
+                new UpdateParam("SecurityGroups", "[\"sg-2\",\"sg-3\"]"))), any(), any());
+        ResourcesVpcConfig stored = service.describeCluster("vpc-update").getResourcesVpcConfig();
+        assertEquals(List.of(defaultSubnet("b"), defaultSubnet("c")), stored.getSubnetIds());
+        assertEquals(List.of("sg-2", "sg-3"), stored.getSecurityGroupIds());
+        assertEquals(Ec2Service.defaultVpcId("us-east-1", "000000000000"), stored.getVpcId());
+    }
+
+    @Test
+    void updateClusterConfigRefusesSubnetsAndSecurityGroupsEksRefusesAndChangesNothing() {
+        EksAddonService addons = mock(EksAddonService.class);
+        EksService service = serviceRecordingUpdates(addons);
+        ResourcesVpcConfig created = new ResourcesVpcConfig();
+        created.setSubnetIds(List.of(defaultSubnet("a"), defaultSubnet("b")));
+        CreateClusterRequest create = new CreateClusterRequest();
+        create.setName("vpc-refuse");
+        create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        create.setResourcesVpcConfig(created);
+        service.createCluster(create);
+        String otherVpc = ec2Service.createVpc("us-east-1", "10.9.0.0/16", false).getVpcId();
+        String foreignSubnet = ec2Service.createSubnet("us-east-1", otherVpc, "10.9.1.0/24", "us-east-1a").getSubnetId();
+
+        List<ResourcesVpcConfig> refused = new ArrayList<>();
+        for (List<String> subnets : List.of(List.of(defaultSubnet("a")), List.of(defaultSubnet("a"), "subnet-nope"), List.of(defaultSubnet("a"), defaultSubnet("a")),
+                List.of(defaultSubnet("a"), foreignSubnet))) {
+            ResourcesVpcConfig vpc = new ResourcesVpcConfig();
+            vpc.setSubnetIds(subnets);
+            refused.add(vpc);
+        }
+        ResourcesVpcConfig tooManyGroups = new ResourcesVpcConfig();
+        tooManyGroups.setSecurityGroupIds(List.of("sg-1", "sg-2", "sg-3", "sg-4", "sg-5", "sg-6"));
+        refused.add(tooManyGroups);
+        for (ResourcesVpcConfig vpc : refused) {
+            AwsException e = assertThrows(AwsException.class,
+                    () -> service.updateClusterConfig("vpc-refuse", vpcUpdate(vpc)));
+            assertEquals("InvalidParameterException", e.getErrorCode());
+        }
+        assertEquals(List.of(defaultSubnet("a"), defaultSubnet("b")),
+                service.describeCluster("vpc-refuse").getResourcesVpcConfig().getSubnetIds());
+        verify(addons, never()).recordUpdate(any(), anyString(), any(), any(), any());
+    }
+
+    @Test
+    void updateClusterConfigSetsTheControlPlaneEgressModeAndNeverMovesBackToAwsManaged() {
+        EksAddonService addons = mock(EksAddonService.class);
+        EksService service = serviceRecordingUpdates(addons);
+        CreateClusterRequest create = new CreateClusterRequest();
+        create.setName("egress-update");
+        create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        service.createCluster(create);
+
+        ResourcesVpcConfig routed = new ResourcesVpcConfig();
+        routed.setControlPlaneEgressMode("CUSTOMER_ROUTED");
+        service.updateClusterConfig("egress-update", vpcUpdate(routed));
+        verify(addons).recordUpdate(any(), eq("ControlPlaneEgressUpdate"),
+                eq(List.of(new UpdateParam("ControlPlaneEgressMode", "CUSTOMER_ROUTED"))), any(), any());
+        assertEquals("CUSTOMER_ROUTED",
+                service.describeCluster("egress-update").getResourcesVpcConfig().getControlPlaneEgressMode());
+
+        ResourcesVpcConfig back = new ResourcesVpcConfig();
+        back.setControlPlaneEgressMode("AWS_MANAGED");
+        AwsException e = assertThrows(AwsException.class,
+                () -> service.updateClusterConfig("egress-update", vpcUpdate(back)));
+        assertEquals("InvalidParameterException", e.getErrorCode());
+        assertEquals("CUSTOMER_ROUTED",
+                service.describeCluster("egress-update").getResourcesVpcConfig().getControlPlaneEgressMode());
+
+        ResourcesVpcConfig mixed = new ResourcesVpcConfig();
+        mixed.setControlPlaneEgressMode("CUSTOMER_ISOLATED");
+        mixed.setEndpointPrivateAccess(true);
+        e = assertThrows(AwsException.class, () -> service.updateClusterConfig("egress-update", vpcUpdate(mixed)));
+        assertEquals("Only one type of update can be allowed.", e.getMessage());
+    }
+
+    @Test
+    void deleteClusterIsRefusedWhileDeletionProtectionIsOnAndUpdateClusterConfigTurnsItOff() {
+        EksAddonService addons = mock(EksAddonService.class);
+        EksService service = serviceRecordingUpdates(addons);
+        CreateClusterRequest create = new CreateClusterRequest();
+        create.setName("protected");
+        create.setRoleArn("arn:aws:iam::000000000000:role/eks-role");
+        create.setDeletionProtection(true);
+        service.createCluster(create);
+        assertTrue(service.describeCluster("protected").isDeletionProtection());
+
+        AwsException e = assertThrows(AwsException.class, () -> service.deleteCluster("protected"));
+        assertEquals("InvalidRequestException", e.getErrorCode());
+        assertEquals("Cluster protected cannot be deleted while DeletionProtection is enabled.", e.getMessage());
+        assertEquals(ClusterStatus.ACTIVE, service.describeCluster("protected").getStatus());
+
+        UpdateClusterConfigRequest off = new UpdateClusterConfigRequest(null, null, null, null, null, null, null,
+                null, false);
+        service.updateClusterConfig("protected", off);
+        verify(addons).recordUpdate(any(), eq("DeletionProtectionUpdate"),
+                eq(List.of(new UpdateParam("DeletionProtection", "false"))), any(), any());
+        assertFalse(service.describeCluster("protected").isDeletionProtection());
+        e = assertThrows(AwsException.class, () -> service.updateClusterConfig("protected", off));
+        assertEquals("InvalidParameterException", e.getErrorCode());
+
+        assertEquals(ClusterStatus.DELETING, service.deleteCluster("protected").getStatus());
     }
 
     @Test
@@ -1454,7 +2180,7 @@ class EksServiceTest {
         Update recorded = new Update("u", "Successful", "UpgradePolicyUpdate", List.of(), 0, List.of());
         when(addons.recordUpdate(any(), anyString(), any(), any(), any())).thenReturn(recorded);
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2Service,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class), addons);
         CreateClusterRequest create = new CreateClusterRequest();
         create.setName("policy-update");
@@ -1482,7 +2208,7 @@ class EksServiceTest {
         Update recorded = new Update("u", "Successful", "AuthenticationModeUpdate", List.of(), 0, List.of());
         when(addons.recordUpdate(any(), anyString(), any(), any(), any())).thenReturn(recorded);
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2Service,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class), addons);
         List<String> modes = List.of("CONFIG_MAP", "API_AND_CONFIG_MAP", "API");
         for (int from = 0; from < modes.size(); from++) {
@@ -1526,7 +2252,7 @@ class EksServiceTest {
         EksAddonService mockAddons = mock(EksAddonService.class);
         EksService service = new EksService(storageFactory, testConfig(),
                 new RegionResolver("us-east-1", "000000000000"), null, null,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class), mockAddons);
 
         CreateClusterRequest req = new CreateClusterRequest();
@@ -1632,6 +2358,27 @@ class EksServiceTest {
         verify(clusterManager).restartForNodeCapacity(cluster, "m5.large");
     }
 
+    /**
+     * Creating or deleting a node group on a running cluster sets the node's control plane taint again, as the node
+     * runs user pods only while it stands for a node group's nodes.
+     */
+    @Test
+    void aNodeGroupCreatedOrDeletedOnARunningClusterSetsTheControlPlaneTaint() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        Cluster cluster = activeClusterWithRunningNode(service, "tainted-cluster");
+
+        service.createNodeGroup("tainted-cluster", nodeGroupRequest("first"));
+        verify(clusterManager, never()).applyControlPlaneTaint(any(), any());
+
+        when(clusterManager.isReady(cluster)).thenReturn(true);
+        service.pollClusterReadiness();
+        verify(clusterManager, times(1)).applyControlPlaneTaint(any(), eq(cluster.getContainerId()));
+
+        service.deleteNodeGroup("tainted-cluster", "first");
+        verify(clusterManager, times(2)).applyControlPlaneTaint(any(), eq(cluster.getContainerId()));
+    }
+
     @Test
     void readinessPollerFinalizesTheReplacedNodeOfAnActiveCluster() {
         EksClusterManager clusterManager = capacitySwapManager(true);
@@ -1654,6 +2401,422 @@ class EksServiceTest {
 
         service.pollClusterReadiness();
         verify(clusterManager).finalizeCluster(cluster);
+    }
+
+    @Test
+    void firstNodeGroupStaysCreatingUntilItsReplacedNodeIsReady() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        Cluster cluster = activeClusterWithRunningNode(service, "creating-until-ready");
+
+        Nodegroup created = service.createNodeGroup("creating-until-ready", nodeGroupRequest("first"));
+
+        assertEquals(NodegroupStatus.CREATING, created.getStatus());
+        assertEquals(NodegroupStatus.CREATING,
+                service.describeNodeGroup("creating-until-ready", "first").getStatus());
+        assertEquals(ClusterStatus.ACTIVE, service.describeCluster("creating-until-ready").getStatus());
+
+        service.pollClusterReadiness();
+        assertEquals(NodegroupStatus.CREATING,
+                service.describeNodeGroup("creating-until-ready", "first").getStatus());
+
+        when(clusterManager.isReady(cluster)).thenReturn(true);
+        service.pollClusterReadiness();
+        assertEquals(NodegroupStatus.ACTIVE,
+                service.describeNodeGroup("creating-until-ready", "first").getStatus());
+        verify(clusterManager).applyControlPlaneTaint(any(), eq(cluster.getContainerId()));
+    }
+
+    @Test
+    void nodeGroupCreatedWhileTheReplacedNodeStartsWaitsForTheSameNodeWithoutAnotherSwap() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        Cluster cluster = activeClusterWithRunningNode(service, "waiting-second");
+
+        service.createNodeGroup("waiting-second", nodeGroupRequest("first"));
+        CreateNodeGroupRequest secondRequest = nodeGroupRequest("second");
+        secondRequest.setInstanceTypes(List.of("m5.large"));
+        Nodegroup second = service.createNodeGroup("waiting-second", secondRequest);
+
+        assertEquals(NodegroupStatus.CREATING, second.getStatus());
+        verify(clusterManager, times(1)).restartForNodeCapacity(cluster, "m5.large");
+
+        when(clusterManager.isReady(cluster)).thenReturn(true);
+        service.pollClusterReadiness();
+        assertEquals(NodegroupStatus.ACTIVE, service.describeNodeGroup("waiting-second", "first").getStatus());
+        assertEquals(NodegroupStatus.ACTIVE, service.describeNodeGroup("waiting-second", "second").getStatus());
+        verify(clusterManager, times(1)).restartForNodeCapacity(cluster, "m5.large");
+    }
+
+    @Test
+    void firstNodeGroupOnTheRunningNodesCapacityIsActiveAtOnce() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        Cluster cluster = activeClusterWithRunningNode(service, "same-capacity");
+        cluster.setNodeInstanceType("t3.medium");
+
+        Nodegroup created = service.createNodeGroup("same-capacity", nodeGroupRequest("first"));
+
+        assertEquals(NodegroupStatus.ACTIVE, created.getStatus());
+        verify(clusterManager, never()).restartForNodeCapacity(any(), anyString());
+        assertFalse(cluster.isFinalizePending());
+    }
+
+    @Test
+    void firstNodeGroupWhoseNodeCannotBeReplacedFailsInsteadOfWaiting() {
+        EksClusterManager clusterManager = capacitySwapManager(false);
+        EksService service = newService(clusterManager, false);
+        activeClusterWithRunningNode(service, "failed-swap");
+
+        Nodegroup failed = service.createNodeGroup("failed-swap", nodeGroupRequest("first"));
+
+        assertEquals(NodegroupStatus.CREATE_FAILED, failed.getStatus());
+    }
+
+    @Test
+    void recreatedClusterSwapsItsNodeForItsFirstNodeGroupAfterTheOldClusterWasDeleted() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        activeClusterWithRunningNode(service, "recreated");
+        service.createNodeGroup("recreated", nodeGroupRequest("first"));
+        service.deleteNodeGroup("recreated", "first");
+        service.deleteCluster("recreated");
+
+        Cluster recreated = activeClusterWithRunningNode(service, "recreated");
+        Nodegroup first = service.createNodeGroup("recreated", nodeGroupRequest("first"));
+
+        assertEquals(NodegroupStatus.CREATING, first.getStatus());
+        verify(clusterManager, times(2)).restartForNodeCapacity(any(), eq("m5.large"));
+        assertEquals("t3.medium", recreated.getNodeInstanceType());
+    }
+
+    private EksService serviceOverStores(Map<String, AccountAwareStorageBackend<?>> stores,
+                                         EksClusterManager clusterManager) {
+        StorageFactory shared = new StorageFactory(null, null) {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <V> AccountAwareStorageBackend<V> create(String serviceName, String fileName,
+                    TypeReference<Map<String, V>> typeReference) {
+                return (AccountAwareStorageBackend<V>) stores.computeIfAbsent(fileName,
+                        ignored -> AccountAwareStorageBackend.inMemory("000000000000"));
+            }
+        };
+        return new EksService(shared, testConfig(false), new RegionResolver("us-east-1", "000000000000"),
+                clusterManager, null, new EksOidcService(shared, JacksonConfig.jsonMapper()),
+                mock(EksAccessEntryService.class), mock(EksPodIdentityAssociationService.class));
+    }
+
+    private EksService restartAfterCapacitySwap(Map<String, AccountAwareStorageBackend<?>> stores,
+                                                EksClusterManager clusterManager, String clusterName) {
+        EksService before = serviceOverStores(stores, clusterManager);
+        activeClusterWithRunningNode(before, clusterName);
+        before.createNodeGroup(clusterName, nodeGroupRequest("first"));
+        Cluster persisted = before.describeCluster(clusterName);
+        persisted.setContainerId(null);
+        persisted.setFinalizePending(false);
+        return serviceOverStores(stores, clusterManager);
+    }
+
+    @Test
+    void nodeGroupLeftCreatingByARestartWaitsForTheRestoredNode() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService restarted = restartAfterCapacitySwap(new HashMap<>(), clusterManager, "restored-waiting");
+        try {
+            restarted.init();
+
+            assertEquals(ClusterStatus.CREATING, restarted.describeCluster("restored-waiting").getStatus());
+            assertEquals(NodegroupStatus.CREATING,
+                    restarted.describeNodeGroup("restored-waiting", "first").getStatus());
+
+            when(clusterManager.isReady(any())).thenReturn(true);
+            restarted.pollClusterReadiness();
+            assertEquals(ClusterStatus.ACTIVE, restarted.describeCluster("restored-waiting").getStatus());
+            assertEquals(NodegroupStatus.ACTIVE,
+                    restarted.describeNodeGroup("restored-waiting", "first").getStatus());
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    @Test
+    void nodeGroupLeftCreatingByARestartBecomesActiveWhenItsClusterIsMetadataOnly() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService restarted = restartAfterCapacitySwap(new HashMap<>(), clusterManager, "metadata-only");
+        try {
+            when(clusterManager.isDockerReachable()).thenReturn(false);
+            doThrow(new RuntimeException("no Docker daemon")).when(clusterManager).restoreCluster(any());
+
+            restarted.init();
+
+            assertEquals(ClusterStatus.ACTIVE, restarted.describeCluster("metadata-only").getStatus());
+            assertEquals(NodegroupStatus.ACTIVE, restarted.describeNodeGroup("metadata-only", "first").getStatus());
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    @Test
+    void nodeGroupLeftCreatingByARestartFailsWhenItsClusterCannotBeRestored() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService restarted = restartAfterCapacitySwap(new HashMap<>(), clusterManager, "unrestorable");
+        try {
+            when(clusterManager.isDockerReachable()).thenReturn(true);
+            doThrow(new RuntimeException("bad container state")).when(clusterManager).restoreCluster(any());
+
+            restarted.init();
+
+            assertEquals(ClusterStatus.FAILED, restarted.describeCluster("unrestorable").getStatus());
+            assertEquals(NodegroupStatus.CREATE_FAILED, restarted.describeNodeGroup("unrestorable", "first").getStatus());
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    @Test
+    void nodeGroupOfAClusterNamedOutsideTheAwsCharsetFailsInsteadOfWaitingForever() {
+        Map<String, AccountAwareStorageBackend<?>> stores = new HashMap<>();
+        AccountAwareStorageBackend<Cluster> clusters = AccountAwareStorageBackend.inMemory("000000000000");
+        AccountAwareStorageBackend<Nodegroup> nodeGroups = AccountAwareStorageBackend.inMemory("000000000000");
+        stores.put("eks-clusters.json", clusters);
+        stores.put("eks-nodegroups.json", nodeGroups);
+        Cluster legacy = new Cluster();
+        legacy.setName("bad.name");
+        legacy.setArn("arn:aws:eks:us-east-1:000000000000:cluster/bad.name");
+        legacy.setStatus(ClusterStatus.ACTIVE);
+        clusters.putForAccount("000000000000", "us-east-1::bad.name", legacy);
+        Nodegroup group = new Nodegroup();
+        group.setNodegroupName("first");
+        group.setClusterName("bad.name");
+        group.setStatus(NodegroupStatus.CREATING);
+        nodeGroups.putForAccount("000000000000", "us-east-1::bad.name/first", group);
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService restarted = serviceOverStores(stores, clusterManager);
+        try {
+            restarted.init();
+
+            assertEquals(ClusterStatus.FAILED, restarted.describeCluster("bad.name").getStatus());
+            assertEquals(NodegroupStatus.CREATE_FAILED, restarted.describeNodeGroup("bad.name", "first").getStatus());
+            verify(clusterManager, never()).restoreCluster(any());
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    @Test
+    void readinessPollingDoesNotActivateANodeGroupWhoseUserDataIsStillRunning() throws Exception {
+        String clusterName = "polled-during-bootstrap";
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        AutoScalingService autoScaling = mock(AutoScalingService.class);
+        EksService service = serviceWithAutoScaling(clusterManager, autoScaling, false, ec2Service);
+        Cluster cluster = activeClusterWithRunningNode(service, clusterName);
+        String userData = Base64.getEncoder().encodeToString("echo bootstrap\n".getBytes(StandardCharsets.UTF_8));
+        LaunchTemplateData templateData = new LaunchTemplateData();
+        templateData.setUserData(userData);
+        LaunchTemplate template = ec2Service.createLaunchTemplate("us-east-1", "polled-bootstrap-template",
+                templateData, null, null);
+        CreateNodeGroupRequest request = nodeGroupRequest("first");
+        request.setLaunchTemplate(Map.of("id", template.getLaunchTemplateId(), "version", "1"));
+        CountDownLatch bootstrapStarted = new CountDownLatch(1);
+        CountDownLatch releaseBootstrap = new CountDownLatch(1);
+        when(clusterManager.executeUserData(any(), eq("first"), eq(userData))).thenAnswer(invocation -> {
+            bootstrapStarted.countDown();
+            assertTrue(releaseBootstrap.await(10, TimeUnit.SECONDS));
+            return UserDataPipeline.ExecutionResult.success(0L, "ok");
+        });
+        when(clusterManager.isReady(cluster)).thenReturn(true);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<Nodegroup> created = executor.submit(() -> service.createNodeGroup(clusterName, request));
+            assertTrue(bootstrapStarted.await(10, TimeUnit.SECONDS));
+
+            service.pollClusterReadiness();
+            assertEquals(NodegroupStatus.CREATING, service.describeNodeGroup(clusterName, "first").getStatus());
+
+            releaseBootstrap.countDown();
+            assertEquals(NodegroupStatus.ACTIVE, created.get(10, TimeUnit.SECONDS).getStatus());
+            verify(clusterManager, times(1)).applyControlPlaneTaint(any(), eq(cluster.getContainerId()));
+        } finally {
+            releaseBootstrap.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void nodeGroupWhoseUserDataWasRunningAtARestartFailsWhileAnotherWaitsForTheRestoredNode() {
+        Map<String, AccountAwareStorageBackend<?>> stores = new HashMap<>();
+        AccountAwareStorageBackend<Nodegroup> nodeGroups = AccountAwareStorageBackend.inMemory("000000000000");
+        stores.put("eks-nodegroups.json", nodeGroups);
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService before = serviceOverStores(stores, clusterManager);
+        Cluster cluster = activeClusterWithRunningNode(before, "interrupted-bootstrap");
+        cluster.setContainerId(null);
+        cluster.setFinalizePending(false);
+        Nodegroup bootstrapping = new Nodegroup();
+        bootstrapping.setNodegroupName("bootstrapping");
+        bootstrapping.setClusterName("interrupted-bootstrap");
+        bootstrapping.setStatus(NodegroupStatus.CREATING);
+        bootstrapping.setBootstrapPending(true);
+        nodeGroups.putForAccount("000000000000", "us-east-1::interrupted-bootstrap/bootstrapping", bootstrapping);
+        Nodegroup waiting = new Nodegroup();
+        waiting.setNodegroupName("waiting");
+        waiting.setClusterName("interrupted-bootstrap");
+        waiting.setStatus(NodegroupStatus.CREATING);
+        nodeGroups.putForAccount("000000000000", "us-east-1::interrupted-bootstrap/waiting", waiting);
+        EksService restarted = serviceOverStores(stores, clusterManager);
+        try {
+            restarted.init();
+
+            Nodegroup failed = restarted.describeNodeGroup("interrupted-bootstrap", "bootstrapping");
+            assertEquals(NodegroupStatus.CREATE_FAILED, failed.getStatus());
+            assertNotNull(failed.getHealth());
+            assertEquals(NodegroupStatus.CREATING,
+                    restarted.describeNodeGroup("interrupted-bootstrap", "waiting").getStatus());
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    @Test
+    void clusterDeletedThroughTheAccountPathForgetsTheNodeGroupItWaitedFor() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        activeClusterWithRunningNode(service, "account-delete");
+        service.createNodeGroup("account-delete", nodeGroupRequest("first"));
+
+        service.deleteClusterForAccount("000000000000", "account-delete");
+        createdStorage("eks-nodegroups.json").deleteForAccount("000000000000", "us-east-1::account-delete/first");
+        activeClusterWithRunningNode(service, "account-delete");
+        service.createNodeGroup("account-delete", nodeGroupRequest("first"));
+
+        verify(clusterManager, times(2)).restartForNodeCapacity(any(), eq("m5.large"));
+    }
+
+    @Test
+    void readinessPollerSetsUpAndFinalizesANodeStartedAgainAfterItExited() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        Cluster cluster = activeClusterWithRunningNode(service, "restarted-node");
+        when(clusterManager.nodeRestart(cluster)).thenReturn(7L);
+
+        // Its API server not answering yet, isReady (which starts the node's setup once it does) is asked again.
+        service.pollClusterReadiness();
+        verify(clusterManager).isReady(cluster);
+        verify(clusterManager, never()).finalizeCluster(cluster);
+
+        when(clusterManager.isReady(cluster)).thenReturn(true);
+        service.pollClusterReadiness();
+        verify(clusterManager).finalizeCluster(cluster);
+        // Only the restart read before the finalize is marked done.
+        verify(clusterManager).restartedNodeFinalized(cluster, 7L);
+        assertEquals(ClusterStatus.ACTIVE, service.describeCluster("restarted-node").getStatus());
+
+        when(clusterManager.nodeRestart(cluster)).thenReturn(0L);
+        service.pollClusterReadiness();
+        verify(clusterManager).finalizeCluster(cluster);
+    }
+
+    @Test
+    void aNodeExitOfAnActiveClusterStartsItsNodeAgain() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        Cluster cluster = activeClusterWithRunningNode(service, "exited-node");
+        EksClusterManager.NodeExit exit = new EksClusterManager.NodeExit(cluster, "existing-container", 1);
+
+        service.onNodeExit(exit);
+
+        verify(clusterManager).restartExitedNode(exit);
+    }
+
+    /**
+     * A node exit seen while its cluster is deleted waits for the delete, which holds the cluster's capacity lock,
+     * and then finds the cluster gone: the node the delete removed isn't started again.
+     */
+    @Test
+    void aNodeExitDuringADeleteWaitsAndLeavesTheNodeStopped() throws Exception {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        Cluster cluster = activeClusterWithRunningNode(service, "exit-during-delete");
+        CountDownLatch stopping = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            stopping.countDown();
+            assertTrue(release.await(10, TimeUnit.SECONDS));
+            return null;
+        }).when(clusterManager).stopCluster(cluster);
+        AtomicReference<Throwable> deleteError = new AtomicReference<>();
+        Thread deleter = deleteThread(service, "exit-during-delete", deleteError);
+        Thread exiting = Thread.ofPlatform().unstarted(() -> service.onNodeExit(
+                new EksClusterManager.NodeExit(cluster, "existing-container", 1)));
+        try {
+            deleter.start();
+            assertTrue(stopping.await(10, TimeUnit.SECONDS));
+            exiting.start();
+
+            assertEquals(Thread.State.BLOCKED,
+                    awaitBlockedOrTerminated(exiting, Duration.ofSeconds(5), "the exit waits for the delete"));
+        } finally {
+            release.countDown();
+            deleter.join(10_000);
+            exiting.join(10_000);
+        }
+
+        assertNull(deleteError.get());
+        verify(clusterManager, never()).restartExitedNode(any());
+    }
+
+    @Test
+    void registeredNodesAreRenewedInActiveClustersOnly() {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        Cluster active = activeClusterWithRunningNode(service, "renewed");
+        Cluster failing = activeClusterWithRunningNode(service, "failing");
+        Cluster creating = activeClusterWithRunningNode(service, "creating");
+        creating.setStatus(ClusterStatus.CREATING);
+        doThrow(new IllegalStateException("boom")).when(clusterManager).renewRegisteredNodes(failing);
+
+        service.renewRegisteredNodes();
+
+        // One cluster's failure doesn't stop the others, nor the next run.
+        verify(clusterManager, timeout(5000)).renewRegisteredNodes(active);
+        verify(clusterManager, timeout(5000)).renewRegisteredNodes(failing);
+        verify(clusterManager, never()).renewRegisteredNodes(creating);
+    }
+
+    /** A cluster whose renewal hangs delays no other cluster's, and isn't renewed again until its renewal is done. */
+    @Test
+    void aSlowClustersRenewalDelaysNoOtherAndIsNotQueuedBehindItself() throws Exception {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        EksService service = newService(clusterManager, false);
+        Cluster slow = activeClusterWithRunningNode(service, "slow");
+        Cluster fast = activeClusterWithRunningNode(service, "fast");
+        CountDownLatch slowStarted = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger slowRenewals = new AtomicInteger();
+        AtomicInteger fastRenewals = new AtomicInteger();
+        doAnswer(invocation -> {
+            slowRenewals.incrementAndGet();
+            slowStarted.countDown();
+            assertTrue(release.await(10, TimeUnit.SECONDS));
+            return null;
+        }).when(clusterManager).renewRegisteredNodes(slow);
+        doAnswer(invocation -> fastRenewals.incrementAndGet()).when(clusterManager).renewRegisteredNodes(fast);
+        try {
+            service.renewRegisteredNodes();
+            assertTrue(slowStarted.await(5, TimeUnit.SECONDS));
+            // While the slow renewal hangs, the sweeps go on renewing the other cluster, each once its last is done.
+            await().atMost(Duration.ofSeconds(5)).pollInterval(Duration.ofMillis(50)).untilAsserted(() -> {
+                service.renewRegisteredNodes();
+                assertTrue(fastRenewals.get() >= 3);
+            });
+            assertEquals(1, slowRenewals.get());
+        } finally {
+            release.countDown();
+        }
+        await().atMost(Duration.ofSeconds(5)).pollInterval(Duration.ofMillis(50)).untilAsserted(() -> {
+            service.renewRegisteredNodes();
+            assertTrue(slowRenewals.get() >= 2);
+        });
     }
 
     @Test
@@ -1689,7 +2852,8 @@ class EksServiceTest {
     @Test
     void deleteIssuedDuringTheFirstNodeGroupSwapWaitsAndThenDeletesCleanly() throws Exception {
         EksClusterManager clusterManager = capacitySwapManager(true);
-        EksService service = newService(clusterManager, false);
+        AutoScalingService autoScaling = mock(AutoScalingService.class);
+        EksService service = serviceWithAutoScaling(clusterManager, autoScaling, false, null);
         activeClusterWithRunningNode(service, "deleted-during-swap");
         List<String> stoppedContainers = new CopyOnWriteArrayList<>();
         doAnswer(invocation -> {
@@ -1704,20 +2868,142 @@ class EksServiceTest {
             Cluster swapping = invocation.getArgument(0);
             swapping.setContainerId(null);
             deleter.start();
-            deleterDuringSwap.set(awaitBlockedOrTerminated(deleter, "the delete during the swap"));
+            deleterDuringSwap.set(awaitBlockedOrTerminated(deleter, Duration.ofSeconds(5),
+                    "the delete during the swap"));
             swapping.setContainerId("replacement-container");
             return true;
         });
-
-        Nodegroup group = service.createNodeGroup("deleted-during-swap", nodeGroupRequest("first"));
-        deleter.join(5000);
+        Nodegroup group;
+        try {
+            group = service.createNodeGroup("deleted-during-swap", nodeGroupRequest("first"));
+        } finally {
+            deleter.join(5000);
+        }
 
         assertEquals(Thread.State.BLOCKED, deleterDuringSwap.get());
         assertFalse(deleter.isAlive());
         assertNull(deleteError.get());
-        assertEquals(NodegroupStatus.ACTIVE, group.getStatus());
-        assertTrue(createdStorage("eks-clusters.json").get("deleted-during-swap").isEmpty());
+        assertEquals(NodegroupStatus.CREATING, group.getStatus());
+        AwsException missing = assertThrows(AwsException.class, () -> service.describeCluster("deleted-during-swap"));
+        assertEquals("ResourceNotFoundException", missing.getErrorCode());
+        String groupName = reportedAutoScalingGroup(group);
+        InOrder order = inOrder(autoScaling, clusterManager);
+        order.verify(autoScaling).createEksManagedGroup(eq("us-east-1"), eq(groupName),
+                anyInt(), anyInt(), anyInt(), any(), any());
+        order.verify(clusterManager).stopCluster(any());
+        order.verify(autoScaling).deleteEksManagedGroup("us-east-1", groupName);
+        verifyNoMoreInteractions(autoScaling);
         assertEquals(List.of("replacement-container"), stoppedContainers);
+    }
+
+    /**
+     * A delete waiting on the first node group's swap cannot slip in once the swap is done and before the node group
+     * has its Auto Scaling group: with no user data to run, the create finishes under the swap's lock. Were the lock
+     * let go in between, the delete waiting on it would take it there, which this check makes it do: it would stop
+     * the node and delete an Auto Scaling group the node group never got.
+     */
+    @Test
+    void aDeleteWaitingOnTheFirstNodeGroupSwapCannotSlipInBeforeItsAutoScalingGroup() throws Exception {
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        AutoScalingService autoScaling = mock(AutoScalingService.class);
+        EksService service = serviceWithAutoScaling(clusterManager, autoScaling, false, null);
+        activeClusterWithRunningNode(service, "slipped-delete");
+        List<String> stoppedContainers = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            stoppedContainers.add(String.valueOf(invocation.<Cluster>getArgument(0).getContainerId()));
+            return null;
+        }).when(clusterManager).stopCluster(any());
+        AtomicReference<Throwable> deleteError = new AtomicReference<>();
+        Thread deleter = deleteThread(service, "slipped-delete", deleteError);
+        AtomicReference<Thread> creator = new AtomicReference<>();
+        when(clusterManager.restartForNodeCapacity(any(), anyString())).thenAnswer(invocation -> {
+            Cluster swapping = invocation.getArgument(0);
+            creator.set(Thread.currentThread());
+            swapping.setContainerId(null);
+            deleter.start();
+            assertEquals(Thread.State.BLOCKED, awaitBlockedOrTerminated(deleter, Duration.ofSeconds(5),
+                    "the delete during the swap"));
+            swapping.setContainerId("replacement-container");
+            return true;
+        });
+        // Where the create lets the lock go, the delete waiting on it runs to its end first.
+        EksService.capacityLockReleasedHook = () -> {
+            if (Thread.currentThread() == creator.get()) {
+                try {
+                    deleter.join(5000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        Nodegroup group;
+        try {
+            group = service.createNodeGroup("slipped-delete", nodeGroupRequest("first"));
+        } finally {
+            EksService.capacityLockReleasedHook = null;
+            deleter.join(5000);
+        }
+
+        assertFalse(deleter.isAlive());
+        assertNull(deleteError.get());
+        assertEquals(NodegroupStatus.CREATING, group.getStatus());
+        String groupName = reportedAutoScalingGroup(group);
+        InOrder order = inOrder(autoScaling, clusterManager);
+        order.verify(autoScaling).createEksManagedGroup(eq("us-east-1"), eq(groupName),
+                anyInt(), anyInt(), anyInt(), any(), any());
+        order.verify(clusterManager).stopCluster(any());
+        order.verify(autoScaling).deleteEksManagedGroup("us-east-1", groupName);
+        verifyNoMoreInteractions(autoScaling);
+        assertEquals(List.of("replacement-container"), stoppedContainers);
+    }
+
+    @Test
+    void deleteIssuedDuringLaunchTemplateNodeGroupStorageWaitsForTheTaintUpdate() throws Exception {
+        String clusterName = "deleted-after-bootstrap";
+        EksClusterManager clusterManager = capacitySwapManager(true);
+        AutoScalingService autoScaling = mock(AutoScalingService.class);
+        EksService service = serviceWithAutoScaling(clusterManager, autoScaling, false, ec2Service);
+        Cluster cluster = activeClusterWithRunningNode(service, clusterName);
+        String userData = Base64.getEncoder().encodeToString("echo bootstrap\n".getBytes(StandardCharsets.UTF_8));
+        LaunchTemplateData templateData = new LaunchTemplateData();
+        templateData.setUserData(userData);
+        LaunchTemplate template = ec2Service.createLaunchTemplate("us-east-1", "bootstrap-template",
+                templateData, null, null);
+        CreateNodeGroupRequest request = nodeGroupRequest("first");
+        request.setLaunchTemplate(Map.of("id", template.getLaunchTemplateId(), "version", "1"));
+        when(clusterManager.executeUserData(any(), eq("first"), eq(userData)))
+                .thenReturn(UserDataPipeline.ExecutionResult.success(0L, "ok"));
+
+        AtomicReference<Throwable> deleteError = new AtomicReference<>();
+        Thread deleter = deleteThread(service, clusterName, deleteError);
+        doAnswer(invocation -> {
+            deleter.start();
+            assertEquals(Thread.State.BLOCKED,
+                    awaitBlockedOrTerminated(deleter, Duration.ofSeconds(5),
+                            "the delete during launch-template node group storage"));
+            return null;
+        }).when(autoScaling).createEksManagedGroup(anyString(), anyString(), anyInt(), anyInt(), anyInt(), any(), any());
+
+        Nodegroup group;
+        try {
+            group = service.createNodeGroup(clusterName, request);
+        } finally {
+            deleter.join(5000);
+        }
+
+        assertFalse(deleter.isAlive());
+        assertNull(deleteError.get());
+        assertEquals(NodegroupStatus.CREATING, group.getStatus());
+        AwsException missing = assertThrows(AwsException.class, () -> service.describeCluster(clusterName));
+        assertEquals("ResourceNotFoundException", missing.getErrorCode());
+        String groupName = reportedAutoScalingGroup(group);
+        InOrder order = inOrder(clusterManager, autoScaling);
+        order.verify(clusterManager).executeUserData(any(), eq("first"), eq(userData));
+        order.verify(autoScaling).createEksManagedGroup(eq("us-east-1"), eq(groupName),
+                anyInt(), anyInt(), anyInt(), any(), any());
+        order.verify(clusterManager).stopCluster(any());
+        order.verify(autoScaling).deleteEksManagedGroup("us-east-1", groupName);
+        verifyNoMoreInteractions(autoScaling);
     }
 
     @Test
@@ -1740,7 +3026,7 @@ class EksServiceTest {
         first.start();
         assertTrue(firstStopping.await(5, TimeUnit.SECONDS));
         second.start();
-        Thread.State secondWhileFirstRuns = awaitBlockedOrTerminated(second, "the second delete");
+        Thread.State secondWhileFirstRuns = awaitBlockedOrTerminated(second, Duration.ofSeconds(5), "the second delete");
         releaseFirst.countDown();
         first.join(5000);
         second.join(5000);
@@ -1766,12 +3052,6 @@ class EksServiceTest {
         });
     }
 
-    // BLOCKED on any monitor counts; the assertions after it show the wait was on the capacity lock.
-    private static Thread.State awaitBlockedOrTerminated(Thread thread, String what) {
-        return ThreadStates.awaitState(thread, EnumSet.of(Thread.State.BLOCKED, Thread.State.TERMINATED),
-                Duration.ofSeconds(5), what);
-    }
-
     @Test
     void firstNodeGroupSwapOnALiveClusterStoresBoth() {
         EksClusterManager clusterManager = capacitySwapManager(true);
@@ -1780,7 +3060,7 @@ class EksServiceTest {
 
         Nodegroup group = service.createNodeGroup("kept-during-swap", nodeGroupRequest("first"));
 
-        assertEquals(NodegroupStatus.ACTIVE, group.getStatus());
+        assertEquals(NodegroupStatus.CREATING, group.getStatus());
         Cluster stored = (Cluster) createdStorage("eks-clusters.json").get("us-east-1::kept-during-swap").orElseThrow();
         assertTrue(stored.isFinalizePending());
         assertTrue(createdStorage("eks-nodegroups.json").get("us-east-1::kept-during-swap/first").isPresent());
@@ -1870,7 +3150,7 @@ class EksServiceTest {
     void aNodeGroupGetsTheAutoScalingGroupItReportsHoldingTheClusterNode() {
         EksClusterManager clusterManager = mock(EksClusterManager.class);
         AutoScalingService autoScaling = mock(AutoScalingService.class);
-        EksService service = serviceWithAutoScaling(clusterManager, autoScaling);
+        EksService service = serviceWithAutoScaling(clusterManager, autoScaling, true, null);
         service.createCluster(createTestClusterRequest("asg-cluster"));
         Instance node = clusterNode("i-0123456789abcdef0", "asg-cluster");
         when(clusterManager.getRegisteredClusterNodeInstance(any())).thenReturn(node);
@@ -1895,7 +3175,7 @@ class EksServiceTest {
     void aNodeRegisteringAfterItsNodeGroupsJoinsEachOfTheirAutoScalingGroups() {
         EksClusterManager clusterManager = mock(EksClusterManager.class);
         AutoScalingService autoScaling = mock(AutoScalingService.class);
-        EksService service = serviceWithAutoScaling(clusterManager, autoScaling);
+        EksService service = serviceWithAutoScaling(clusterManager, autoScaling, true, null);
         service.init();
         @SuppressWarnings("unchecked")
         ArgumentCaptor<Consumer<Instance>> listener = ArgumentCaptor.forClass(Consumer.class);
@@ -1928,7 +3208,7 @@ class EksServiceTest {
     @Test
     void deletingANodeGroupOrItsClusterDeletesTheirAutoScalingGroups() {
         AutoScalingService autoScaling = mock(AutoScalingService.class);
-        EksService service = serviceWithAutoScaling(mock(EksClusterManager.class), autoScaling);
+        EksService service = serviceWithAutoScaling(mock(EksClusterManager.class), autoScaling, true, null);
         service.createCluster(createTestClusterRequest("asg-delete"));
         String first = reportedAutoScalingGroup(service.createNodeGroup("asg-delete", nodeGroupRequest("first")));
         String second = reportedAutoScalingGroup(service.createNodeGroup("asg-delete", nodeGroupRequest("second")));
@@ -1949,7 +3229,7 @@ class EksServiceTest {
     @Test
     void anAutoScalingGroupThatFailsToDeleteLeavesTheNodeGroupAndClusterDeletionsToFinish() {
         AutoScalingService autoScaling = mock(AutoScalingService.class);
-        EksService service = serviceWithAutoScaling(mock(EksClusterManager.class), autoScaling);
+        EksService service = serviceWithAutoScaling(mock(EksClusterManager.class), autoScaling, true, null);
         service.createCluster(createTestClusterRequest("asg-delete-failure"));
         String first = reportedAutoScalingGroup(
                 service.createNodeGroup("asg-delete-failure", nodeGroupRequest("first")));
@@ -2023,9 +3303,10 @@ class EksServiceTest {
         verifyNoMoreInteractions(autoScaling);
     }
 
-    private EksService serviceWithAutoScaling(EksClusterManager clusterManager, AutoScalingService autoScaling) {
-        return new EksService(storageFactory, testConfig(true), regionResolver, clusterManager, null,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+    private EksService serviceWithAutoScaling(EksClusterManager clusterManager, AutoScalingService autoScaling,
+                                              boolean mock, Ec2Service launchTemplates) {
+        return new EksService(storageFactory, testConfig(mock), regionResolver, clusterManager, launchTemplates,
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class), null, autoScaling);
     }
 
@@ -2262,7 +3543,7 @@ class EksServiceTest {
         };
         return new EksService(storageFactory, testConfig(mock),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, null,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
     }
 
     @Test
@@ -2351,7 +3632,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(new InMemoryStorage<>());
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                ec2Service, new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of(subnetId));
@@ -2454,7 +3735,7 @@ class EksServiceTest {
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         Ec2Service ec2Service = realEc2Service();
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                ec2Service, new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         CreateClusterRequest req = new CreateClusterRequest();
         req.setName("cluster-no-vpc");
@@ -2478,7 +3759,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(new InMemoryStorage<>());
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                ec2Service, new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of(subnetId));
@@ -2508,7 +3789,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(new InMemoryStorage<>());
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                ec2Service, new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of(subnetId));
@@ -2550,7 +3831,7 @@ class EksServiceTest {
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         StorageFactory storageFactory = fixedStorageFactory(clusterStore);
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                mockEc2, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                mockEc2, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         AwsException ex = assertThrows(AwsException.class, () -> service.deleteCluster("failing-delete-cluster"));
         assertEquals("DependencyViolation", ex.getErrorCode());
@@ -2580,7 +3861,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(clusterStore);
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(true), regionResolver, null,
-                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         service.init();
 
@@ -2619,7 +3900,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(clusterStore);
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(true), regionResolver, null,
-                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         service.init();
 
@@ -2644,7 +3925,7 @@ class EksServiceTest {
         StorageFactory oidcStorageFactory = fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>());
 
         EksService firstRun = new EksService(storageFactory, testConfig(), regionResolver, null,
-                ec2Service, new EksOidcService(oidcStorageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(oidcStorageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of(subnetId));
@@ -2661,7 +3942,7 @@ class EksServiceTest {
 
         // Simulate restart by creating a new EksService instance backed by the same storage and ec2Service
         EksService restarted = new EksService(storageFactory, testConfig(true), regionResolver, null,
-                ec2Service, new EksOidcService(oidcStorageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(oidcStorageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
         restarted.init();
 
         Cluster described = restarted.describeCluster("round-trip-cluster");
@@ -2679,7 +3960,7 @@ class EksServiceTest {
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         Ec2Service ec2Service = realEc2Service();
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                ec2Service, new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setVpcId("vpc-nonexistent");
@@ -2713,7 +3994,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(failingStorage);
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setSubnetIds(List.of(subnetId));
@@ -2761,7 +4042,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(clusterStore);
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(true), regionResolver, null,
-                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         assertDoesNotThrow(service::init);
 
@@ -2798,7 +4079,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(clusterStore);
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(true), regionResolver, null,
-                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                ec2Service, new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         assertDoesNotThrow(service::init);
 
@@ -2822,7 +4103,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(new InMemoryStorage<>());
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null,
-                spyEc2, new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class));
+                spyEc2, new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
         vpcConfig.setVpcId(defaultVpc);
@@ -2954,7 +4235,7 @@ class EksServiceTest {
         EksService service = new EksService(fixedStorageFactory(clusterStore), testConfig(true),
                 new RegionResolver("us-east-1", "000000000000"), mock(EksClusterManager.class), null,
                 new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()),
-                        new ObjectMapper()), mock(EksAccessEntryService.class),
+                        JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class), addons);
         KubernetesNetworkConfig loadBalancing = new KubernetesNetworkConfig();
         loadBalancing.setElasticLoadBalancing(new ElasticLoadBalancing(true));
@@ -3148,7 +4429,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(clusterStore);
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(true), regionResolver, null,
-                realEc2Service(), new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                realEc2Service(), new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         assertDoesNotThrow(service::init);
 
@@ -3179,7 +4460,7 @@ class EksServiceTest {
         StorageFactory storageFactory = fixedStorageFactory(clusterStore);
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
         EksService service = new EksService(storageFactory, testConfig(true), regionResolver, null,
-                realEc2Service(), new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                realEc2Service(), new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
 
         assertDoesNotThrow(service::init);
 
@@ -3196,7 +4477,7 @@ class EksServiceTest {
         RegionResolver regionResolver = new RegionResolver("us-east-1", "000000000000");
 
         EksService service1 = new EksService(storageFactory, testConfig(true), regionResolver, null,
-                realEc2Service(), new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                realEc2Service(), new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
         service1.init();
 
         CreateClusterRequest req = createTestClusterRequest("restart-cluster");
@@ -3209,7 +4490,7 @@ class EksServiceTest {
         Cluster created = service1.createCluster(req);
 
         EksService service2 = new EksService(storageFactory, testConfig(true), regionResolver, null,
-                realEc2Service(), new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), new ObjectMapper()), mock(EksAccessEntryService.class));
+                realEc2Service(), new EksOidcService(fixedStorageFactory(new InMemoryStorage<String, ClusterOidcKey>()), JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class));
         service2.init();
 
         Cluster described = service2.describeCluster("restart-cluster");
@@ -3262,7 +4543,9 @@ class EksServiceTest {
         Cluster createdDefault = eksService.createCluster(defaultReq);
         assertFalse(createdDefault.isExplicitVersion());
 
-        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper mapper = JacksonConfig.jsonMapperBuilder()
+                .findAndAddModules()
+                .build();
         Cluster reloadedExplicit = mapper.readValue(mapper.writeValueAsString(createdExplicit), Cluster.class);
         assertTrue(reloadedExplicit.isExplicitVersion());
         assertEquals("1.29", reloadedExplicit.getVersion());
@@ -3285,7 +4568,9 @@ class EksServiceTest {
         assertEquals("wire-explicit-cluster", responseCopy.getName());
         assertEquals("1.29", responseCopy.getVersion());
 
-        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper mapper = JacksonConfig.jsonMapperBuilder()
+                .findAndAddModules()
+                .build();
         String json = mapper.writeValueAsString(responseCopy);
         assertFalse(json.contains("explicitVersion"));
         assertTrue(json.contains("\"version\":\"1.29\""));
@@ -3387,7 +4672,7 @@ class EksServiceTest {
         String subnetId = ec2.createSubnet("us-east-1", vpcId, "172.31.1.0/24", "us-east-1a").getSubnetId();
 
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class));
 
         CreateClusterRequest req = createTestClusterRequest("vpc-cidr-cluster");
@@ -3407,7 +4692,7 @@ class EksServiceTest {
         String subnetId = ec2.createSubnet("us-east-1", vpcId, "10.0.1.0/24", "us-east-1a").getSubnetId();
 
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class));
 
         CreateClusterRequest req = createTestClusterRequest("overlap-cidr-cluster");
@@ -3433,7 +4718,7 @@ class EksServiceTest {
         String subnetId = ec2.createSubnet("us-east-1", vpcId, "10.100.1.0/24", "us-east-1a").getSubnetId();
 
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class));
 
         CreateClusterRequest req = createTestClusterRequest("alt-cidr-cluster");
@@ -3461,7 +4746,7 @@ class EksServiceTest {
         vpcStore.put("us-east-1::" + vpcId, vpc);
 
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class));
 
         CreateClusterRequest req = createTestClusterRequest("both-overlap-cluster");
@@ -3575,7 +4860,7 @@ class EksServiceTest {
 
         // An explicit null on the wire is drift in its own right: OpenTofu reads it as "the remote
         // value is set to nothing" rather than "unset", so the keys must be absent entirely.
-        ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         Map<String, Object> wire = mapper.readValue(mapper.writeValueAsString(described),
                 new TypeReference<Map<String, Object>>() {
                 });
@@ -3816,7 +5101,7 @@ class EksServiceTest {
         };
         return new EksService(storageFactory, testConfig(true),
                 new RegionResolver("us-east-1", "000000000000"), clusterManager, ec2,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class), null, autoScaling);
     }
 
@@ -3864,7 +5149,7 @@ class EksServiceTest {
         String subnetId = ec2.createSubnet("us-east-1", vpcId, "172.31.1.0/24", "us-east-1a").getSubnetId();
 
         EksService service = new EksService(storageFactory, testConfig(), regionResolver, null, ec2,
-                new EksOidcService(storageFactory, new ObjectMapper()), mock(EksAccessEntryService.class),
+                new EksOidcService(storageFactory, JacksonConfig.jsonMapper()), mock(EksAccessEntryService.class),
                 mock(EksPodIdentityAssociationService.class));
 
         CreateClusterRequest req = createTestClusterRequest("colliding-sg-leak");
@@ -3927,7 +5212,7 @@ class EksServiceTest {
                         ignored -> AccountAwareStorageBackend.inMemory("000000000000"));
             }
         };
-        EksOidcService oidc = new EksOidcService(shared, new ObjectMapper());
+        EksOidcService oidc = new EksOidcService(shared, JacksonConfig.jsonMapper());
         List<EksService> services = new ArrayList<>();
         for (String region : regions) {
             services.add(new EksService(shared, testConfig(), new RegionResolver(region, "000000000000"), null,
@@ -4021,7 +5306,7 @@ class EksServiceTest {
         profile.setClusterName("legacy");
         profile.setFargateProfileArn("arn:aws:eks:eu-west-1:" + account + ":fargateprofile/legacy/pods/id");
         profiles.putForAccount(account, "legacy/pods", profile);
-        String keyId = new EksOidcService(fixedStorageFactory(keys), new ObjectMapper())
+        String keyId = new EksOidcService(fixedStorageFactory(keys), JacksonConfig.jsonMapper())
                 .ensureKeyForAccount(account, "legacy", issuer).getKeyId();
 
         List<EksService> services = servicesSharingStores(stores, "us-east-1", "eu-west-1");

@@ -13,6 +13,7 @@ import org.junit.jupiter.api.TestMethodOrder;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.*;
@@ -64,6 +65,7 @@ class AppConfigIntegrationTest {
                 .then()
                 .statusCode(201)
                 .body("Name", equalTo("test-env"))
+                .body("State", equalTo("ReadyForDeployment"))
                 .extract().path("Id");
     }
 
@@ -134,7 +136,7 @@ class AppConfigIntegrationTest {
                 .then()
                 .statusCode(200)
                 .header("Content-Type", startsWith("application/json"))
-                .header("Version-Label", equalTo("1"))
+                .header("Version-Label", nullValue())
                 .header("Next-Poll-Configuration-Token", notNullValue())
                 .header("Next-Poll-Configuration-Token", not(equalTo(configToken)))
                 .header("Next-Poll-Interval-In-Seconds", equalTo("15"))
@@ -185,6 +187,7 @@ class AppConfigIntegrationTest {
         given()
                 .header("Content-Type", "application/json")
                 .header("Description", "v2")
+                .header("VersionLabel", "release-two")
                 .body("{\"foo\": \"baz\"}".getBytes())
                 .when().post("/applications/" + appId + "/configurationprofiles/" + profileId + "/hostedconfigurationversions")
                 .then()
@@ -205,7 +208,7 @@ class AppConfigIntegrationTest {
                 .then()
                 .statusCode(200)
                 .header("Content-Type", startsWith("application/json"))
-                .header("Version-Label", equalTo("2"))
+                .header("Version-Label", equalTo("release-two"))
                 .header("Next-Poll-Configuration-Token", notNullValue())
                 .header("Next-Poll-Configuration-Token", not(equalTo(unchangedConfigToken)))
                 .body("foo", equalTo("baz"));
@@ -234,7 +237,7 @@ class AppConfigIntegrationTest {
                 .when().get("/configuration")
                 .then()
                 .statusCode(200)
-                .header("Version-Label", equalTo("2"))
+                .header("Version-Label", equalTo("release-two"))
                 .body("foo", equalTo("baz"))
                 .extract().header("Next-Poll-Configuration-Token");
 
@@ -243,7 +246,7 @@ class AppConfigIntegrationTest {
                 .when().get("/configuration")
                 .then()
                 .statusCode(200)
-                .header("Version-Label", equalTo("2"))
+                .header("Version-Label", equalTo("release-two"))
                 .body("foo", equalTo("baz"));
 
         given()
@@ -380,6 +383,12 @@ class AppConfigIntegrationTest {
                 .body("State", equalTo("BAKING"))
                 .body("PercentageComplete", equalTo(100.0f))
                 .body("DeploymentStrategyId", equalTo("AppConfig.AllAtOnce"));
+
+        given()
+                .when().get("/applications/" + appId + "/environments/" + envId)
+                .then()
+                .statusCode(200)
+                .body("State", equalTo("Deploying"));
     }
 
     @Test @Order(39)
@@ -549,8 +558,9 @@ class AppConfigIntegrationTest {
     // deploymentstrategy/extension/extensionassociation are real, taggable AppConfig resource
     // types per the API. Unlike environment/deployment above, their ARNs don't nest under
     // application/..., so they need their own top-level branch in AppConfigTagHandler#parseArn.
-    // Regression coverage for that ARN-shape acceptance. Floci stores tags for applications and
-    // environments only, so tagging these is accepted and not stored, and only 200-not-400 is asserted.
+    // Regression coverage for that ARN-shape acceptance, so only 200-not-400 is asserted here. Floci
+    // does not implement extensions, so their tags are accepted and not stored; deployment strategy
+    // tags are stored (aDeploymentStrategyKeepsItsTags).
 
     @Test @Order(24)
     void listTagsForDeploymentStrategyArnIsAcceptedNotRejected() {
@@ -825,7 +835,7 @@ class AppConfigIntegrationTest {
                 .when().get("/configuration")
                 .then().statusCode(200)
                 .header("Content-Type", startsWith("application/json"))
-                .header("Version-Label", equalTo("1"))
+                .header("Version-Label", nullValue())
                 .header("Next-Poll-Configuration-Token", notNullValue())
                 .body("flags", nullValue())
                 .body("values", nullValue())
@@ -1020,7 +1030,7 @@ class AppConfigIntegrationTest {
                 .then().statusCode(200)
                 .header("Content-Type", startsWith("application/ion"))
                 .header("Content-Type", containsString("type=AWS.AppConfig.FeatureFlags"))
-                .header("Version-Label", equalTo("1"))
+                .header("Version-Label", nullValue())
                 .extract().asByteArray();
         assertEquals(IonTestSupport.parse("promo::[uk::[(eq $storeId \"uk\"), "
                         + "'''{\"_variant\":\"uk\",\"enabled\":true,\"storeId\":\"uk\"}'''],"
@@ -1237,7 +1247,7 @@ class AppConfigIntegrationTest {
                 .queryParam("configuration_token", token)
                 .when().get("/configuration")
                 .then().statusCode(200)
-                .header("Version-Label", equalTo("1"));
+                .header("Version-Label", nullValue());
     }
 
     /** Deploys a feature flag profile whose one flag has variants; returns the StartConfigurationSession body. */
@@ -1412,6 +1422,69 @@ class AppConfigIntegrationTest {
                         + "/environment/" + taggedEnvId))
                 .then().statusCode(200)
                 .body("Tags.Team", equalTo("a"));
+    }
+
+    /** A configuration profile keeps its create-time Tags and those TagResource adds, and answers leave them out. */
+    @Test @Order(67)
+    void aConfigurationProfileKeepsItsTags() {
+        String taggedProfileId = given()
+                .contentType(ContentType.JSON)
+                .body("{\"Name\": \"tagged-profile\", \"LocationUri\": \"hosted\", \"Tags\": {\"Team\": \"a\"}}")
+                .when().post("/applications/" + appId + "/configurationprofiles")
+                .then().statusCode(201)
+                .body("$", not(hasKey("tags")))
+                .extract().path("Id");
+        given().when().get("/applications/" + appId + "/configurationprofiles/" + taggedProfileId)
+                .then().statusCode(200)
+                .body("$", not(hasKey("tags")));
+        given().when().get("/applications/" + appId + "/configurationprofiles")
+                .then().statusCode(200)
+                .body("Items.find { it.Id == '" + taggedProfileId + "' }", not(hasKey("tags")));
+
+        assertTagsRoundTrip("arn:aws:appconfig:us-east-1:000000000000:application/" + appId
+                + "/configurationprofile/" + taggedProfileId);
+
+        given().when().delete("/applications/" + appId + "/configurationprofiles/" + taggedProfileId)
+                .then().statusCode(204);
+    }
+
+    /** A deployment strategy keeps its create-time Tags and those TagResource adds, and answers leave them out. */
+    @Test @Order(68)
+    void aDeploymentStrategyKeepsItsTags() {
+        String taggedStrategyId = given()
+                .contentType(ContentType.JSON)
+                .body("{\"Name\": \"tagged-strategy\", \"DeploymentDurationInMinutes\": 0, "
+                        + "\"GrowthFactor\": 100, \"ReplicateTo\": \"NONE\", \"Tags\": {\"Team\": \"a\"}}")
+                .when().post("/deploymentstrategies")
+                .then().statusCode(201)
+                .body("$", not(hasKey("tags")))
+                .extract().path("Id");
+        given().when().get("/deploymentstrategies/" + taggedStrategyId)
+                .then().statusCode(200)
+                .body("$", not(hasKey("tags")));
+        given().when().get("/deploymentstrategies")
+                .then().statusCode(200)
+                .body("Items.find { it.Id == '" + taggedStrategyId + "' }", not(hasKey("tags")));
+
+        assertTagsRoundTrip("arn:aws:appconfig:us-east-1:000000000000:deploymentstrategy/" + taggedStrategyId);
+
+        given().when().delete("/deployementstrategies/" + taggedStrategyId).then().statusCode(204);
+    }
+
+    /** The resource {@code arn} names was created with Team=a: TagResource adds a tag, UntagResource removes one. */
+    private static void assertTagsRoundTrip(String arn) {
+        given().urlEncodingEnabled(false).when().get(tagsPath(arn))
+                .then().statusCode(200)
+                .body("Tags", equalTo(Map.of("Team", "a")));
+        given().urlEncodingEnabled(false).contentType(ContentType.JSON)
+                .body("{\"Tags\": {\"env\": \"local\"}}")
+                .when().post(tagsPath(arn))
+                .then().statusCode(204);
+        given().urlEncodingEnabled(false).when().delete(tagsPath(arn) + "?tagKeys=Team")
+                .then().statusCode(204);
+        given().urlEncodingEnabled(false).when().get(tagsPath(arn))
+                .then().statusCode(200)
+                .body("Tags", equalTo(Map.of("env", "local")));
     }
 
     /** The modeled {@code /tags/{ResourceArn}} for an ARN, encoded as one path segment as an SDK sends it. */

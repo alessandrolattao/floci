@@ -1,14 +1,12 @@
 package io.floci.aws.services.cloudmap;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsErrorResponse;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsJson11Controller;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
+import io.floci.aws.services.cloudmap.CloudMapService.NamespaceFilter;
 import io.floci.aws.services.cloudmap.model.Instance;
 import io.floci.aws.services.cloudmap.model.Namespace;
 import io.floci.aws.services.cloudmap.model.Operation;
@@ -17,6 +15,10 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -103,7 +105,7 @@ public class CloudMapHandler {
     }
 
     private Response handleListNamespaces(JsonNode request, String region) {
-        PaginatedResult<Namespace> page = service.listNamespaces(region,
+        PaginatedResult<Namespace> page = service.listNamespaces(region, parseNamespaceFilters(request),
                 Pagination.parseMaxResults(request, "MaxResults", "InvalidInput"),
                 Pagination.parseNextToken(request, "NextToken", "InvalidInput"));
         ObjectNode response = objectMapper.createObjectNode();
@@ -203,21 +205,26 @@ public class CloudMapHandler {
     }
 
     private Response handleListInstances(JsonNode request, String region) {
-        List<Instance> instances = service.listInstances(text(request, "ServiceId"), region);
+        PaginatedResult<Instance> page = service.listInstances(text(request, "ServiceId"), region,
+                Pagination.parseMaxResults(request, "MaxResults", "InvalidInput"),
+                Pagination.parseNextToken(request, "NextToken", "InvalidInput"));
         ObjectNode response = objectMapper.createObjectNode();
         ArrayNode arr = response.putArray("Instances");
-        for (Instance i : instances) {
+        for (Instance i : page.items()) {
             ObjectNode node = objectMapper.createObjectNode();
             node.put("Id", i.getInstanceId());
             node.set("Attributes", attributesNode(i.getAttributes()));
             arr.add(node);
+        }
+        if (page.nextToken() != null) {
+            response.put("NextToken", page.nextToken());
         }
         return Response.ok(response).build();
     }
 
     private Response handleGetInstancesHealthStatus(JsonNode request, String region) {
         List<String> ids = new ArrayList<>();
-        request.path("Instances").forEach(n -> ids.add(n.asText()));
+        request.path("Instances").forEach(n -> ids.add(JsonNodes.asText(n)));
         Map<String, String> status = service.getInstancesHealthStatus(text(request, "ServiceId"), ids, region);
         ObjectNode response = objectMapper.createObjectNode();
         ObjectNode statusNode = response.putObject("Status");
@@ -228,7 +235,7 @@ public class CloudMapHandler {
     // ──────────────────────────── Discovery ────────────────────────────
 
     private Response handleDiscoverInstances(JsonNode request, String region) {
-        Integer maxResults = request.has("MaxResults") ? request.path("MaxResults").asInt() : null;
+        Integer maxResults = request.has("MaxResults") ? JsonNodes.asInt(request.path("MaxResults"), 0) : null;
         CloudMapService.DiscoverResult result = service.discoverInstances(
                 text(request, "NamespaceName"), text(request, "ServiceName"),
                 text(request, "HealthStatus"), parseAttributes(request.path("QueryParameters")),
@@ -265,7 +272,7 @@ public class CloudMapHandler {
 
     private Response handleUntagResource(JsonNode request, String region) {
         List<String> keys = new ArrayList<>();
-        request.path("TagKeys").forEach(k -> keys.add(k.asText()));
+        request.path("TagKeys").forEach(k -> keys.add(JsonNodes.asText(k)));
         service.untagResource(text(request, "ResourceARN"), keys, region);
         return Response.ok(objectMapper.createObjectNode()).build();
     }
@@ -393,14 +400,25 @@ public class CloudMapHandler {
         JsonNode filtersNode = request.path("Filters");
         if (filtersNode.isArray()) {
             for (JsonNode f : filtersNode) {
-                String name = f.path("Name").asText(null);
+                String name = JsonNodes.asText(f.path("Name"), null);
                 if (name == null) {
                     continue;
                 }
                 List<String> values = new ArrayList<>();
-                f.path("Values").forEach(v -> values.add(v.asText()));
+                f.path("Values").forEach(v -> values.add(JsonNodes.asText(v)));
                 filters.put(name, values);
             }
+        }
+        return filters;
+    }
+
+    private List<NamespaceFilter> parseNamespaceFilters(JsonNode request) {
+        List<NamespaceFilter> filters = new ArrayList<>();
+        for (JsonNode f : request.path("Filters")) {
+            List<String> values = new ArrayList<>();
+            f.path("Values").forEach(v -> values.add(JsonNodes.asText(v)));
+            filters.add(new NamespaceFilter(JsonNodes.asText(f.path("Name"), ""),
+                    JsonNodes.asText(f.path("Condition"), "EQ"), values));
         }
         return filters;
     }
@@ -408,7 +426,7 @@ public class CloudMapHandler {
     private Map<String, String> parseAttributes(JsonNode attributesNode) {
         Map<String, String> attributes = new LinkedHashMap<>();
         if (attributesNode != null && attributesNode.isObject()) {
-            attributesNode.fields().forEachRemaining(e -> attributes.put(e.getKey(), e.getValue().asText()));
+            attributesNode.properties().iterator().forEachRemaining(e -> attributes.put(e.getKey(), JsonNodes.asText(e.getValue())));
         }
         return attributes;
     }
@@ -418,9 +436,9 @@ public class CloudMapHandler {
         JsonNode tagsNode = request.path("Tags");
         if (tagsNode.isArray()) {
             for (JsonNode tag : tagsNode) {
-                String key = tag.path("Key").asText(null);
+                String key = JsonNodes.asText(tag.path("Key"), null);
                 if (key != null) {
-                    tags.put(key, tag.path("Value").asText(null));
+                    tags.put(key, JsonNodes.asText(tag.path("Value"), null));
                 }
             }
         }
@@ -429,7 +447,7 @@ public class CloudMapHandler {
 
     private String text(JsonNode request, String field) {
         JsonNode node = request.path(field);
-        return node.isMissingNode() || node.isNull() ? null : node.asText(null);
+        return node.isMissingNode() || node.isNull() ? null : JsonNodes.asText(node, null);
     }
 
     private String rawJson(JsonNode node) {

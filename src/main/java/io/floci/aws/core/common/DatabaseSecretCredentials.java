@@ -1,8 +1,8 @@
 package io.floci.aws.core.common;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -14,7 +14,7 @@ import java.util.Optional;
 public record DatabaseSecretCredentials(String username, String password) {
 
     private static final Logger LOG = Logger.getLogger(DatabaseSecretCredentials.class);
-    private static final ObjectMapper DEFAULT_MAPPER = new ObjectMapper();
+    private static final ObjectMapper DEFAULT_MAPPER = JacksonConfig.jsonMapper();
 
     public DatabaseSecretCredentials {
         Objects.requireNonNull(username, "username must not be null");
@@ -39,7 +39,9 @@ public record DatabaseSecretCredentials(String username, String password) {
             return parse(mapper.readTree(secretString));
         } catch (Exception ignored) {
             // An unparseable secret string is treated as missing credentials; callers handle Optional.empty()
-            LOG.debugv("Failed to parse database credentials from secret string: {0}", ignored.getMessage());
+            // Only the class: the parser's message quotes the text it could not read, which is the secret.
+            LOG.debugv("Failed to parse database credentials from secret string: {0}",
+                    ignored.getClass().getSimpleName());
             return Optional.empty();
         }
     }
@@ -65,6 +67,6 @@ public record DatabaseSecretCredentials(String username, String password) {
 
     private static String textOrNull(JsonNode node, String field) {
         JsonNode child = node.get(field);
-        return (child != null && !child.isNull()) ? child.asText() : null;
+        return (child != null && !child.isNull()) ? JsonNodes.asText(child) : null;
     }
 }

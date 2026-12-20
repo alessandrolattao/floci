@@ -4,6 +4,7 @@ import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.config.TlsCertificateManager;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.testing.ParallelLocks;
+import io.floci.core.docker.DockerHostResolver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
@@ -12,6 +13,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -123,7 +125,7 @@ class ContainerReachableEndpointTest {
     @Test
     void customResourceResponseUrlStaysHttpForAnIpTheCertificateDoesNotName() {
         // The container-IP fallback when the embedded DNS server cannot start, or an IP set as
-        // docker-host-override: the leaf does not name it, so a handler verifying the certificate
+        // docker.host-override: the leaf does not name it, so a handler verifying the certificate
         // would refuse https where http works.
         when(tls.enabled()).thenReturn(true);
         when(config.port()).thenReturn(4566);
@@ -158,6 +160,14 @@ class ContainerReachableEndpointTest {
 
         assertEquals(Optional.empty(), endpoint(4510).httpsBaseUrl(true));
         assertEquals(Optional.empty(), endpoint(4510).httpsBaseUrl(false));
+    }
+
+    @Test
+    void httpsBaseUrlIsEmptyWithTlsOff() {
+        when(tls.enabled()).thenReturn(false);
+
+        assertEquals(Optional.empty(), endpoint(4566).httpsBaseUrl(true));
+        verifyNoInteractions(tlsCertificates);
     }
 
     @Test

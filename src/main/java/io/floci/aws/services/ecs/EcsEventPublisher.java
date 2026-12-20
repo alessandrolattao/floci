@@ -1,8 +1,5 @@
 package io.floci.aws.services.ecs;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.ecs.model.Container;
 import io.floci.aws.services.ecs.model.EcsServiceModel;
@@ -12,6 +9,9 @@ import io.floci.aws.services.eventbridge.EventBridgeService;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Instant;
 import java.util.List;
@@ -102,11 +102,17 @@ public class EcsEventPublisher {
 
     /** Emits one ECS Deployment State Change. */
     public void emitDeploymentStateChange(EcsServiceModel svc, String eventName, String reason, String region) {
+        emitDeploymentStateChange(svc, svc.getDeploymentId(), eventName, reason, region);
+    }
+
+    /** As above for a deployment the caller already evaluated, so a concurrent update cannot swap the id. */
+    public void emitDeploymentStateChange(EcsServiceModel svc, String deploymentId, String eventName,
+                                          String reason, String region) {
         try {
             ObjectNode detail = objectMapper.createObjectNode();
             detail.put("eventType", "SERVICE_DEPLOYMENT_FAILED".equals(eventName) ? "ERROR" : "INFO");
             detail.put("eventName", eventName);
-            detail.put("deploymentId", svc.getDeploymentId());
+            detail.put("deploymentId", deploymentId);
             detail.put("updatedAt", Instant.now().toString());
             detail.put("reason", reason);
             putEvent(DEPLOYMENT_DETAIL_TYPE, svc.getServiceArn(), detail, region);

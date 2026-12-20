@@ -1,10 +1,25 @@
 package io.floci.aws.services.lakeformation;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.services.lakeformation.model.*;
+import io.floci.aws.services.lakeformation.model.AddLFTagsToResourceRequest;
+import io.floci.aws.services.lakeformation.model.CreateLFTagRequest;
+import io.floci.aws.services.lakeformation.model.DeleteLFTagRequest;
+import io.floci.aws.services.lakeformation.model.DeregisterResourceRequest;
+import io.floci.aws.services.lakeformation.model.DescribeResourceRequest;
+import io.floci.aws.services.lakeformation.model.GetDataLakeSettingsRequest;
+import io.floci.aws.services.lakeformation.model.GetLFTagRequest;
+import io.floci.aws.services.lakeformation.model.GrantPermissionsRequest;
+import io.floci.aws.services.lakeformation.model.ListLFTagsRequest;
+import io.floci.aws.services.lakeformation.model.ListPermissionsRequest;
+import io.floci.aws.services.lakeformation.model.ListResourcesRequest;
+import io.floci.aws.services.lakeformation.model.PutDataLakeSettingsRequest;
+import io.floci.aws.services.lakeformation.model.RegisterResourceRequest;
+import io.floci.aws.services.lakeformation.model.RemoveLFTagsFromResourceRequest;
+import io.floci.aws.services.lakeformation.model.RevokePermissionsRequest;
+import io.floci.aws.services.lakeformation.model.UpdateLFTagRequest;
+import io.floci.aws.services.lakeformation.model.UpdateResourceRequest;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.POST;
@@ -14,9 +29,11 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @Path("/")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 @Consumes(MediaType.APPLICATION_JSON)
 public class LakeFormationController {
 

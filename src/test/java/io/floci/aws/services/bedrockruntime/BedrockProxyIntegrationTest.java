@@ -1,9 +1,5 @@
 package io.floci.aws.services.bedrockruntime;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 import io.floci.aws.testing.SidecarContainersProfile;
@@ -16,6 +12,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -145,7 +145,7 @@ class BedrockProxyIntegrationTest {
                 .then()
                     .statusCode(200);
                 JsonNode sent = objectMapper.readTree(received.get().body());
-                assertEquals(effort, sent.path("reasoning_effort").asText());
+                assertEquals(effort, sent.path("reasoning_effort").asString());
                 assertEquals(withTextFormat, sent.has("response_format"));
                 assertFalse(sent.has("outputConfig"));
                 assertFalse(sent.has("effort"));
@@ -189,10 +189,10 @@ class BedrockProxyIntegrationTest {
             .statusCode(200);
 
         JsonNode responseFormat = objectMapper.readTree(received.get().body()).path("response_format");
-        assertEquals("json_schema", responseFormat.path("type").asText());
+        assertEquals("json_schema", responseFormat.path("type").asString());
         JsonNode forwarded = responseFormat.path("json_schema");
-        assertEquals("label_response", forwarded.path("name").asText());
-        assertEquals("A readiness label", forwarded.path("description").asText());
+        assertEquals("label_response", forwarded.path("name").asString());
+        assertEquals("A readiness label", forwarded.path("description").asString());
         assertFalse(forwarded.has("strict"), "Bedrock schemas must not acquire OpenAI-only strict restrictions");
         assertEquals(schema, forwarded.path("schema"));
     }
@@ -221,7 +221,7 @@ class BedrockProxyIntegrationTest {
         JsonNode sent = objectMapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
                 .readTree(received.get().body());
         assertEquals("0.1234567890123456789", sent.path("response_format").path("json_schema")
-                .path("schema").path("properties").path("value").path("const").asText());
+                .path("schema").path("properties").path("value").path("const").asString());
     }
 
     @Test
@@ -242,9 +242,9 @@ class BedrockProxyIntegrationTest {
         .then()
             .statusCode(200);
         JsonNode format = objectMapper.readTree(received.get().body()).path("response_format").path("json_schema");
-        assertEquals("response", format.path("name").asText());
+        assertEquals("response", format.path("name").asString());
         assertFalse(format.has("description"));
-        assertEquals("object", format.path("schema").path("type").asText());
+        assertEquals("object", format.path("schema").path("type").asString());
     }
 
     @ParameterizedTest
@@ -369,7 +369,7 @@ class BedrockProxyIntegrationTest {
         JsonNode messages = objectMapper.readTree(received.get().body()).path("messages");
         assertEquals(1, messages.size());
         assertEquals("data:image/" + format + ";base64,AQID",
-                messages.get(0).path("content").get(0).path("image_url").path("url").asText());
+                messages.get(0).path("content").get(0).path("image_url").path("url").asString());
     }
 
     @ParameterizedTest
@@ -392,7 +392,7 @@ class BedrockProxyIntegrationTest {
         .then()
             .statusCode(200);
         assertEquals("data:image/png;base64," + encoded, objectMapper.readTree(received.get().body())
-                .path("messages").get(0).path("content").get(0).path("image_url").path("url").asText());
+                .path("messages").get(0).path("content").get(0).path("image_url").path("url").asString());
     }
 
     @Test
@@ -470,7 +470,8 @@ class BedrockProxyIntegrationTest {
                 .contentType("application/json")
                 .header("Authorization", AUTH_HEADER)
                 .body("""
-                    {"messages":[
+                    {"toolConfig":{"tools":[{"toolSpec":{"name":"get_image","inputSchema":{"json":{"type":"object"}}}}]},
+                     "messages":[
                         {"role":"assistant","content":[{"toolUse":{"toolUseId":"call_1","name":"get_image","input":{}}}]},
                         {"role":"user","content":[{"toolResult":{"toolUseId":"call_1","content":%s}}]}
                     ]}
@@ -501,7 +502,8 @@ class BedrockProxyIntegrationTest {
             .contentType("application/json")
             .header("Authorization", AUTH_HEADER)
             .body("""
-                {"messages":[
+                {"toolConfig":{"tools":[{"toolSpec":{"name":"get_result","inputSchema":{"json":{"type":"object"}}}}]},
+                "messages":[
                     {"role":"assistant","content":[{"toolUse":{"toolUseId":"call_1","name":"get_result","input":{}}}]},
                     {"role":"user","content":[{"toolResult":{"toolUseId":"call_1","content":[
                         {"text":"result"},{"json":{"ok":true}},{"text":"done"}
@@ -513,9 +515,9 @@ class BedrockProxyIntegrationTest {
         .then()
             .statusCode(200);
         JsonNode toolMessage = objectMapper.readTree(received.get().body()).path("messages").get(1);
-        assertEquals("tool", toolMessage.path("role").asText());
-        assertEquals("call_1", toolMessage.path("tool_call_id").asText());
-        assertEquals("result\n{\"ok\":true}\ndone", toolMessage.path("content").asText());
+        assertEquals("tool", toolMessage.path("role").asString());
+        assertEquals("call_1", toolMessage.path("tool_call_id").asString());
+        assertEquals("result\n{\"ok\":true}\ndone", toolMessage.path("content").asString());
     }
 
     @Test
@@ -573,9 +575,9 @@ class BedrockProxyIntegrationTest {
         assertNotNull(r);
         assertEquals("Bearer test-key", r.headers().getFirst("Authorization"));
         JsonNode sentRequest = objectMapper.readTree(r.body());
-        assertEquals("claude-3-haiku", sentRequest.path("model").asText());
-        assertEquals("get_weather", sentRequest.path("tools").get(0).path("function").path("name").asText());
-        assertEquals("object", sentRequest.path("tools").get(0).path("function").path("parameters").path("type").asText());
+        assertEquals("claude-3-haiku", sentRequest.path("model").asString());
+        assertEquals("get_weather", sentRequest.path("tools").get(0).path("function").path("name").asString());
+        assertEquals("object", sentRequest.path("tools").get(0).path("function").path("parameters").path("type").asString());
     }
 
     @Test
@@ -697,6 +699,7 @@ class BedrockProxyIntegrationTest {
             .header("Authorization", AUTH_HEADER)
             .body("""
                 {
+                  "toolConfig": {"tools": [{"toolSpec": {"name": "get_weather", "inputSchema": {"json": {"type": "object"}}}}]},
                   "messages": [
                     {"role": "user", "content": [{"text": "weather in Berlin?"}]},
                     {"role": "assistant", "content": [{"toolUse": {"toolUseId": "call_1", "name": "get_weather", "input": {"city": "Berlin"}}}]},
@@ -713,12 +716,12 @@ class BedrockProxyIntegrationTest {
         boolean hasAssistantToolCall = false;
         boolean hasToolResultMessage = false;
         for (JsonNode m : sentMessages) {
-            if ("assistant".equals(m.path("role").asText()) && m.path("tool_calls").isArray()
-                    && "get_weather".equals(m.path("tool_calls").get(0).path("function").path("name").asText())) {
+            if ("assistant".equals(m.path("role").asString()) && m.path("tool_calls").isArray()
+                    && "get_weather".equals(m.path("tool_calls").get(0).path("function").path("name").asString())) {
                 hasAssistantToolCall = true;
             }
-            if ("tool".equals(m.path("role").asText()) && "call_1".equals(m.path("tool_call_id").asText())
-                    && m.path("content").asText().contains("18C sunny")) {
+            if ("tool".equals(m.path("role").asString()) && "call_1".equals(m.path("tool_call_id").asString())
+                    && m.path("content").asString().contains("18C sunny")) {
                 hasToolResultMessage = true;
             }
         }
@@ -743,6 +746,7 @@ class BedrockProxyIntegrationTest {
             .header("Authorization", AUTH_HEADER)
             .body("""
                 {
+                  "toolConfig": {"tools": [{"toolSpec": {"name": "get_weather", "inputSchema": {"json": {"type": "object"}}}}]},
                   "messages": [
                     {"role": "user", "content": [{"text": "weather in Berlin?"}]},
                     {"role": "assistant", "content": [{"toolUse": {"toolUseId": "call_1", "name": "get_weather", "input": {"city": "Berlin"}}}]}
@@ -757,7 +761,7 @@ class BedrockProxyIntegrationTest {
         JsonNode sentMessages = objectMapper.readTree(received.get().body()).path("messages");
         JsonNode assistantMessage = null;
         for (JsonNode m : sentMessages) {
-            if ("assistant".equals(m.path("role").asText())) {
+            if ("assistant".equals(m.path("role").asString())) {
                 assistantMessage = m;
             }
         }
@@ -876,8 +880,8 @@ class BedrockProxyIntegrationTest {
             .statusCode(200);
 
         JsonNode sentRequest = objectMapper.readTree(received.get().body());
-        assertEquals("function", sentRequest.path("tool_choice").path("type").asText());
-        assertEquals("get_weather", sentRequest.path("tool_choice").path("function").path("name").asText());
+        assertEquals("function", sentRequest.path("tool_choice").path("type").asString());
+        assertEquals("get_weather", sentRequest.path("tool_choice").path("function").path("name").asString());
     }
 
     @Test
@@ -915,7 +919,7 @@ class BedrockProxyIntegrationTest {
             .statusCode(200);
 
         JsonNode sentRequest = objectMapper.readTree(received.get().body());
-        assertEquals("required", sentRequest.path("tool_choice").asText());
+        assertEquals("required", sentRequest.path("tool_choice").asString());
     }
 
     @Test
@@ -1075,20 +1079,14 @@ class BedrockProxyIntegrationTest {
             .statusCode(200);
 
         JsonNode sentRequest = objectMapper.readTree(received.get().body());
-        assertEquals("</tool>", sentRequest.path("stop").get(0).asText());
-        assertEquals("STOP", sentRequest.path("stop").get(1).asText());
+        assertEquals("</tool>", sentRequest.path("stop").get(0).asString());
+        assertEquals("STOP", sentRequest.path("stop").get(1).asString());
     }
 
     @Test
-    void converse_nullOrMissingToolChoiceNameIsIgnored() throws IOException {
+    void converse_toolChoiceToolWithoutNameIsRefused() {
         nextResponseBody.set("""
-            {
-              "choices": [{
-                "finish_reason": "stop",
-                "message": {"role": "assistant", "content": "ok"}
-              }],
-              "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-            }
+            {"choices":[{"finish_reason":"stop","message":{"content":"unexpected"}}]}
             """);
 
         given()
@@ -1111,10 +1109,10 @@ class BedrockProxyIntegrationTest {
         .when()
             .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
-            .statusCode(200);
+            .statusCode(400)
+            .body("__type", equalTo("ValidationException"));
 
-        JsonNode sentRequest = objectMapper.readTree(received.get().body());
-        assertFalse(sentRequest.has("tool_choice"));
+        assertNull(received.get());
     }
 
     @Test
@@ -1154,7 +1152,7 @@ class BedrockProxyIntegrationTest {
 
         JsonNode sentRequest = objectMapper.readTree(received.get().body());
         assertTrue(sentRequest.path("stream").asBoolean());
-        assertEquals("claude-3-haiku", sentRequest.path("model").asText());
+        assertEquals("claude-3-haiku", sentRequest.path("model").asString());
     }
 
     @Test
@@ -1327,5 +1325,21 @@ class BedrockProxyIntegrationTest {
         .then()
             .statusCode(400)
             .body("__type", equalTo("ValidationException"));
+    }
+
+    @Test
+    void invokeModelWithResponseStream_notSupportedByProxyBackend_returns501() {
+        given()
+            .contentType("application/json")
+            .header("Authorization", AUTH_HEADER)
+            .body("""
+                {"anthropic_version": "bedrock-2023-05-31", "max_tokens": 64,
+                 "messages": [{"role": "user", "content": "hi"}]}
+                """)
+        .when()
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/invoke-with-response-stream")
+        .then()
+            .statusCode(501)
+            .body("__type", equalTo("UnsupportedOperationException"));
     }
 }

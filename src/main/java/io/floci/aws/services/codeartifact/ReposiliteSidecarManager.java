@@ -1,7 +1,6 @@
 package io.floci.aws.services.codeartifact;
 
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.core.common.ContainerTeardown;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
@@ -9,6 +8,7 @@ import io.floci.aws.core.common.docker.ContainerLifecycleManager.EndpointInfo;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
 import io.floci.aws.core.common.docker.SidecarHealthHelper;
+import io.floci.core.docker.ContainerTeardown;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
@@ -32,7 +32,7 @@ import java.util.Optional;
  *
  * <p>Implements {@link ContainerTeardown} rather than observing {@code ShutdownEvent} directly:
  * {@code ContainerTeardowns} already drains every implementation both at process shutdown
- * and on {@code /state/reset}/{@code /state/nuke}, so a reset now actually stops the managed
+ * and on {@code /state/reset}, so a reset now actually stops the managed
  * container instead of leaving it running with every {@code CodeArtifactRepository} record that
  * named it gone.
  */
@@ -151,7 +151,7 @@ public class ReposiliteSidecarManager implements ContainerTeardown {
                 .withName(containerName)
                 .withEnv("REPOSILITE_OPTS", "--token " + MANAGED_TOKEN_NAME + ":" + managedSecret)
                 .withDynamicPort(REPOSILITE_PORT)
-                .withDockerNetwork(config.services().dockerNetwork())
+                .withDockerNetwork(config.docker().network())
                 .withEmbeddedDns()
                 .withLogRotation()
                 .build();

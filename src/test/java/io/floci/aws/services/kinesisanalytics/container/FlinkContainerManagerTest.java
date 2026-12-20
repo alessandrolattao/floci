@@ -1,29 +1,28 @@
 package io.floci.aws.services.kinesisanalytics.container;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.Container;
 import com.github.dockerjava.api.model.MountType;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.core.common.docker.ContainerBuilder;
-import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerExecStubs;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.EndpointInfo;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerSpec;
-import io.floci.aws.core.common.docker.DockerHostResolver;
-import io.floci.aws.core.common.docker.LaunchedContainerAwsEnv;
+import io.floci.aws.services.common.container.LaunchedContainerAwsEnv;
 import io.floci.aws.services.kinesisanalytics.model.FlinkApplication;
 import io.floci.aws.services.kinesisanalytics.model.Snapshot;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3Object;
 import io.floci.aws.testing.DockerArchiveUploadFixture;
+import io.floci.core.docker.ContainerDetector;
+import io.floci.core.docker.DockerHostResolver;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.junit.jupiter.api.BeforeEach;
@@ -32,6 +31,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
@@ -76,7 +77,7 @@ import static org.mockito.Mockito.when;
  */
 class FlinkContainerManagerTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final List<String> AWS_ENV = List.of(
             "AWS_DEFAULT_REGION=us-west-2",
             "AWS_REGION=us-west-2",
@@ -108,7 +109,7 @@ class FlinkContainerManagerTest {
 
         EmulatorConfig.ServicesConfig servicesConfig = mock(EmulatorConfig.ServicesConfig.class);
         when(servicesConfig.kinesisAnalytics()).thenReturn(kinesisAnalyticsConfig);
-        when(servicesConfig.dockerNetwork()).thenReturn(Optional.of("floci-network"));
+        when(dockerConfig.network()).thenReturn(Optional.of("floci-network"));
 
         EmulatorConfig.DnsConfig dnsConfig = mock(EmulatorConfig.DnsConfig.class);
         when(dnsConfig.containerFallbackEnabled()).thenReturn(false);
@@ -501,10 +502,10 @@ class FlinkContainerManagerTest {
                 Mockito.mock(EmulatorConfig.KinesisAnalyticsServiceConfig.class);
         when(config.services()).thenReturn(services);
         when(services.kinesisAnalytics()).thenReturn(kinesisAnalytics);
-        when(services.dockerNetwork()).thenReturn(Optional.empty());
         when(kinesisAnalytics.defaultImage()).thenReturn(Optional.empty());
         EmulatorConfig.DockerConfig docker = Mockito.mock(EmulatorConfig.DockerConfig.class);
         when(config.docker()).thenReturn(docker);
+        when(docker.network()).thenReturn(Optional.empty());
         when(docker.logMaxSize()).thenReturn("10m");
         when(docker.logMaxFile()).thenReturn("3");
         EmulatorConfig.StorageConfig storage = storageWithInitImage("busybox:stable");
@@ -559,10 +560,10 @@ class FlinkContainerManagerTest {
 
         assertTrue(root.isArray());
         assertEquals(2, root.size());
-        assertEquals("ProducerConfigProperties", root.get(0).get("PropertyGroupId").asText());
-        assertEquals("LATEST", root.get(0).get("PropertyMap").get("flink.stream.initpos").asText());
-        assertEquals("us-west-2", root.get(0).get("PropertyMap").get("aws.region").asText());
-        assertEquals("ConsumerConfigProperties", root.get(1).get("PropertyGroupId").asText());
+        assertEquals("ProducerConfigProperties", root.get(0).get("PropertyGroupId").asString());
+        assertEquals("LATEST", root.get(0).get("PropertyMap").get("flink.stream.initpos").asString());
+        assertEquals("us-west-2", root.get(0).get("PropertyMap").get("aws.region").asString());
+        assertEquals("ConsumerConfigProperties", root.get(1).get("PropertyGroupId").asString());
     }
 
     @Test

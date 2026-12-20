@@ -1,8 +1,7 @@
 package io.floci.aws.services.firehose;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.firehose.model.DeliveryStreamDescription;
 import io.floci.aws.services.firehose.model.DeliveryStreamDescription.ProcessingConfiguration;
@@ -16,6 +15,8 @@ import io.floci.aws.services.s3.S3Service;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
@@ -89,8 +90,18 @@ public class FirehoseLambdaTransformer {
         this.regionResolver = regionResolver;
     }
 
-    /** What a transformation produced: the records still to deliver, plus the counts for the flush log line. */
-    public record Outcome(List<byte[]> records, int droppedRecords, int failedRecords, String errorKey) {}
+    /**
+     * What a transformation produced: the records still to deliver, the {@code metadata.partitionKeys} the function
+     * returned for each of them (empty when it returned none), plus the counts for the flush log line.
+     */
+    public record Outcome(List<byte[]> records, List<Map<String, String>> partitionKeys,
+                          int droppedRecords, int failedRecords, String errorKey) {
+
+        public Outcome(List<byte[]> records, int droppedRecords, int failedRecords, String errorKey) {
+            this(records, records.stream().map(r -> Map.<String, String>of()).toList(),
+                    droppedRecords, failedRecords, errorKey);
+        }
+    }
 
     public Outcome transform(DeliveryStreamDescription stream, String bucket, List<byte[]> records,
                              Instant deliveryTime) {
@@ -120,6 +131,7 @@ public class FirehoseLambdaTransformer {
                 numberOfRetries(processor) + 1);
 
         List<byte[]> delivered = new ArrayList<>(records.size());
+        List<Map<String, String>> partitionKeys = new ArrayList<>(records.size());
         List<FailedRecord> failures = new ArrayList<>();
         int dropped = 0;
         for (int i = 0; i < records.size(); i++) {
@@ -131,13 +143,14 @@ public class FirehoseLambdaTransformer {
                 dropped++;
             } else {
                 delivered.add(verdict.data());
+                partitionKeys.add(verdict.partitionKeys());
             }
         }
 
         String errorKey = failures.isEmpty() ? null
                 : writeErrorOutput(stream, s3, bucket, failures, deliveryTime, functionArn,
                         invocation.attemptsMade(), errorOutputGuard);
-        return new Outcome(delivered, dropped, failures.size(), errorKey);
+        return new Outcome(delivered, partitionKeys, dropped, failures.size(), errorKey);
     }
 
     // ── configuration ────────────────────────────────────────────────────────
@@ -239,7 +252,7 @@ public class FirehoseLambdaTransformer {
                 return Verdict.failed("Lambda.InvalidReturnFormat", NULL_DATA_MESSAGE);
             }
             try {
-                return Verdict.transformed(Base64.getDecoder().decode(result.data()));
+                return Verdict.transformed(Base64.getDecoder().decode(result.data()), result.partitionKeys());
             } catch (IllegalArgumentException e) {
                 return Verdict.failed("Lambda.InvalidReturnFormat",
                         "The data field must be base64 encoded: " + e.getMessage());
@@ -247,21 +260,21 @@ public class FirehoseLambdaTransformer {
         }
     }
 
-    private record LambdaResult(String result, String data) {}
+    private record LambdaResult(String result, String data, Map<String, String> partitionKeys) {}
 
     /** A transformed payload, a failure, or, with every member null, a drop. */
-    private record Verdict(byte[] data, String errorCode, String errorMessage) {
+    private record Verdict(byte[] data, Map<String, String> partitionKeys, String errorCode, String errorMessage) {
 
-        static Verdict transformed(byte[] data) {
-            return new Verdict(data, null, null);
+        static Verdict transformed(byte[] data, Map<String, String> partitionKeys) {
+            return new Verdict(data, partitionKeys, null, null);
         }
 
         static Verdict dropped() {
-            return new Verdict(null, null, null);
+            return new Verdict(null, null, null, null);
         }
 
         static Verdict failed(String errorCode, String errorMessage) {
-            return new Verdict(null, errorCode, errorMessage);
+            return new Verdict(null, null, errorCode, errorMessage);
         }
     }
 
@@ -331,7 +344,8 @@ public class FirehoseLambdaTransformer {
                 if (recordId == null) {
                     continue;
                 }
-                LambdaResult result = new LambdaResult(text(record, "result"), text(record, "data"));
+                LambdaResult result = new LambdaResult(text(record, "result"), text(record, "data"),
+                        partitionKeys(record));
                 if (results.putIfAbsent(recordId, result) != null) {
                     duplicatedIds.add(recordId);
                 }
@@ -354,9 +368,25 @@ public class FirehoseLambdaTransformer {
         }
     }
 
+    /** String values only: a key the prefix names but the function did not return as a string stays unresolved. */
+    private static Map<String, String> partitionKeys(JsonNode record) {
+        JsonNode keys = record.path("metadata").path("partitionKeys");
+        if (!keys.isObject()) {
+            return Map.of();
+        }
+        Map<String, String> partitionKeys = new LinkedHashMap<>();
+        for (String name : keys.propertyNames()) {
+            String value = text(keys, name);
+            if (value != null) {
+                partitionKeys.put(name, value);
+            }
+        }
+        return partitionKeys;
+    }
+
     private static String text(JsonNode node, String field) {
         JsonNode value = node.get(field);
-        return value == null || !value.isTextual() ? null : value.asText();
+        return value == null || !value.isString() ? null : JsonNodes.asText(value);
     }
 
     // ── error output ─────────────────────────────────────────────────────────

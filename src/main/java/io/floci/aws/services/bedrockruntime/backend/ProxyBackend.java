@@ -1,15 +1,17 @@
 package io.floci.aws.services.bedrockruntime.backend;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonExceptions;
 import io.quarkus.vertx.http.runtime.CurrentVertxRequest;
 import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -34,6 +36,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
+
+import static io.floci.aws.services.bedrockruntime.backend.BedrockValidationErrors.invalid;
 
 /**
  * Forwards Bedrock Converse requests to any OpenAI-compatible {@code /chat/completions}
@@ -99,9 +103,8 @@ public class ProxyBackend implements BedrockBackend {
     }
 
     @Override
-    public byte[] invokeModel(String modelId, byte[] body) {
-        throw new AwsException("ValidationException",
-                "InvokeModel is not supported by the bedrock-runtime proxy backend; use Converse.", 400);
+    public InvokeModelResult invokeModel(String modelId, byte[] body) {
+        throw invalid("InvokeModel is not supported by the bedrock-runtime proxy backend; use Converse.");
     }
 
     @Override
@@ -123,8 +126,8 @@ public class ProxyBackend implements BedrockBackend {
             try (InputStream body = call.response().body();
                  Stream<String> lines = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8)).lines()) {
                 BedrockOpenAiTranslator.streamBedrockEvents(objectMapper, lines, output, startNanos);
-            } catch (IOException failure) {
-                throw new UncheckedIOException(failure);
+            } catch (IOException | JacksonException failure) {
+                throw new UncheckedIOException(JacksonExceptions.asIOException(failure));
             } finally {
                 call.finish();
             }
@@ -234,8 +237,7 @@ public class ProxyBackend implements BedrockBackend {
     private HttpRequest buildHttpRequest(EmulatorConfig.BedrockProxyConfig proxyConfig, ObjectNode openAiRequest) {
         String baseUrl = proxyConfig.url()
                 .filter(url -> !url.isBlank())
-                .orElseThrow(() -> new AwsException("ValidationException",
-                        "floci.services.bedrock-runtime.proxy.url is required when backend=proxy.", 400));
+                .orElseThrow(() -> invalid("floci.services.bedrock-runtime.proxy.url is required when backend=proxy."));
 
         byte[] requestBody;
         try {
@@ -253,8 +255,7 @@ public class ProxyBackend implements BedrockBackend {
                     .timeout(Duration.ofSeconds(proxyConfig.requestTimeoutSeconds()))
                     .header("Content-Type", "application/json");
         } catch (IllegalArgumentException e) {
-            throw new AwsException("ValidationException",
-                    "floci.services.bedrock-runtime.proxy.url is not a valid URL: " + e.getMessage(), 400);
+            throw invalid("floci.services.bedrock-runtime.proxy.url is not a valid URL: " + e.getMessage());
         }
         proxyConfig.apiKey()
                 .filter(key -> !key.isBlank())
@@ -274,10 +275,9 @@ public class ProxyBackend implements BedrockBackend {
         if (proxyConfig.defaultModel().isPresent()) {
             return proxyConfig.defaultModel().get();
         }
-        throw new AwsException("ValidationException",
-                "No model mapping found for: " + bedrockModelId
-                        + ". Set FLOCI_SERVICES_BEDROCK_RUNTIME_PROXY_MODEL_MAPPING or "
-                        + "FLOCI_SERVICES_BEDROCK_RUNTIME_PROXY_DEFAULT_MODEL", 400);
+        throw invalid("No model mapping found for: " + bedrockModelId
+                + ". Set FLOCI_SERVICES_BEDROCK_RUNTIME_PROXY_MODEL_MAPPING or "
+                + "FLOCI_SERVICES_BEDROCK_RUNTIME_PROXY_DEFAULT_MODEL");
     }
 
     static Map<String, String> parseModelMapping(String raw) {

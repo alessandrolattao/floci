@@ -1,15 +1,14 @@
 package io.floci.aws.services.lambda;
 
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.Digests;
 import io.floci.aws.core.common.EpochSeconds;
+import io.floci.aws.core.common.IamEnforcementFilter;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.services.iam.IamAuthorizedActions;
 import io.floci.aws.services.lambda.model.EventSourceMapping;
 import io.floci.aws.services.lambda.model.InvocationType;
 import io.floci.aws.services.lambda.model.InvokeResult;
@@ -33,8 +32,12 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.json.JsonWriteFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
-import java.io.IOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -49,7 +52,7 @@ import java.util.Objects;
  * All endpoints are under /2015-03-31 matching the AWS Lambda API version.
  */
 @Path("/2015-03-31")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 @Consumes(MediaType.APPLICATION_JSON)
 public class LambdaController {
 
@@ -59,14 +62,16 @@ public class LambdaController {
     private final RegionResolver regionResolver;
     private final ObjectMapper objectMapper;
     private final PreSignedUrlGenerator presignGenerator;
+    private final IamEnforcementFilter iamEnforcementFilter;
 
     @Inject
     public LambdaController(LambdaService lambdaService, RegionResolver regionResolver, ObjectMapper objectMapper,
-                            PreSignedUrlGenerator presignGenerator) {
+                            PreSignedUrlGenerator presignGenerator, IamEnforcementFilter iamEnforcementFilter) {
         this.lambdaService = lambdaService;
         this.regionResolver = regionResolver;
         this.objectMapper = objectMapper;
         this.presignGenerator = presignGenerator;
+        this.iamEnforcementFilter = iamEnforcementFilter;
     }
 
     // ──────────────────────────── CreateFunction ────────────────────────────
@@ -106,10 +111,22 @@ public class LambdaController {
         ObjectNode root = objectMapper.createObjectNode();
         root.set("Configuration", objectMapper.valueToTree(buildReadConfiguration(fn, effectiveQualifier)));
         ObjectNode code = root.putObject("Code");
-        if ("Image".equals(fn.getPackageType()) && fn.getImageUri() != null) {
+        // Read as a pair under the lock UpdateFunctionCode writes it under (see LambdaFunctionStore).
+        String imageUri;
+        String resolvedImageUri;
+        if ("Image".equals(fn.getPackageType())) {
+            synchronized (lambdaService.lockForImageUriPair(fn.getFunctionArn())) {
+                imageUri = fn.getImageUri();
+                resolvedImageUri = fn.getResolvedImageUri();
+            }
+        } else {
+            imageUri = null;
+            resolvedImageUri = null;
+        }
+        if ("Image".equals(fn.getPackageType()) && imageUri != null) {
             code.put("RepositoryType", "ECR");
-            code.put("ImageUri", fn.getImageUri());
-            code.put("ResolvedImageUri", fn.getImageUri());
+            code.put("ImageUri", imageUri);
+            code.put("ResolvedImageUri", resolvedImageUri != null ? resolvedImageUri : imageUri);
         } else {
             String base = uriInfo.getBaseUri().toString();
             if (base.endsWith("/")) {
@@ -139,7 +156,37 @@ public class LambdaController {
             root.putObject("Concurrency").put("ReservedConcurrentExecutions", reservedConcurrency);
         }
 
+        withoutUnallowedMembers(root, "lambda:GetFunction", fn.getFunctionArn(),
+                IamEnforcementFilter.requestAuthorization(headers.getHeaderString(HttpHeaders.AUTHORIZATION),
+                        uriInfo.getQueryParameters()));
         return Response.ok(root).build();
+    }
+
+    /**
+     * Leaves out of {@code response} each member the authorized-actions table says {@code operation} returns only to
+     * a caller allowed an action ({@link IamAuthorizedActions#returnedOnlyIf}), where the caller is not allowed it on
+     * {@code resource}: "Lambda returns tag data only if you have explicit allow permissions for lambda:ListTags", so a
+     * GetFunction by a caller not allowed {@code lambda:ListTags} on the function carries no {@code Tags}. Nothing is
+     * left out with IAM enforcement off or for a request carrying no caller credential.
+     */
+    private void withoutUnallowedMembers(ObjectNode response, String operation, String resource,
+                                         String authorization) {
+        if (iamEnforcementFilter == null) {
+            return;
+        }
+        for (IamAuthorizedActions.ReturnedOnlyIf gate : IamAuthorizedActions.returnedOnlyIf(operation)) {
+            if (!response.has(gate.member())) {
+                continue;
+            }
+            try {
+                iamEnforcementFilter.authorizeEntryResource(authorization, gate.action(), resource);
+            } catch (AwsException e) {
+                if (!"AccessDenied".equals(e.getErrorCode())) {
+                    throw e;
+                }
+                response.remove(gate.member());
+            }
+        }
     }
 
     // ──────────────────────────── ListFunctions ────────────────────────────
@@ -316,9 +363,9 @@ public class LambdaController {
         }
         try {
             byte[] decoded = Base64.getDecoder().decode(encoded);
-            return objectMapper.writer().with(JsonGenerator.Feature.ESCAPE_NON_ASCII)
+            return objectMapper.writer().with(JsonWriteFeature.ESCAPE_NON_ASCII)
                     .writeValueAsString(objectMapper.readTree(decoded));
-        } catch (IOException | IllegalArgumentException e) {
+        } catch (JacksonException | IllegalArgumentException e) {
             throw new AwsException("InvalidRequestContentException",
                     "Could not parse the client context: it must be base64-encoded JSON.", 400);
         }
@@ -352,12 +399,18 @@ public class LambdaController {
     @GET
     @Path("/event-source-mappings")
     public Response listEventSourceMappings(@QueryParam("FunctionName") String functionArn,
-                                            @QueryParam("EventSourceArn") String eventSourceArn) {
-        List<EventSourceMapping> esms = lambdaService.listEventSourceMappings(functionArn, eventSourceArn);
+                                            @QueryParam("EventSourceArn") String eventSourceArn,
+                                            @QueryParam("MaxItems") String maxItems,
+                                            @QueryParam("Marker") String marker) {
+        PaginatedResult<EventSourceMapping> page =
+                lambdaService.listEventSourceMappings(functionArn, eventSourceArn, maxItems, marker);
         ObjectNode root = objectMapper.createObjectNode();
         ArrayNode items = root.putArray("EventSourceMappings");
-        for (EventSourceMapping esm : esms) {
+        for (EventSourceMapping esm : page.items()) {
             items.add(objectMapper.valueToTree(buildEsmResponse(esm)));
+        }
+        if (page.nextToken() != null) {
+            root.put("NextMarker", page.nextToken());
         }
         return Response.ok(root).build();
     }
@@ -702,9 +755,11 @@ public class LambdaController {
     private Map<String, Double> extractRoutingConfig(Map<String, Object> rc) {
         if (rc == null) return null;
         Object weights = rc.get("AdditionalVersionWeights");
-        if (!(weights instanceof Map)) return null;
-        Map<String, Object> raw = (Map<String, Object>) weights;
-        if (raw.isEmpty()) return null;
+        if (weights != null && !(weights instanceof Map)) {
+            throw new AwsException("InvalidParameterValueException", "AdditionalVersionWeights must be an object", 400);
+        }
+        // A present RoutingConfig without weights is the SDK's spelling of "clear": it skips a nil map.
+        Map<String, Object> raw = weights instanceof Map ? (Map<String, Object>) weights : Map.of();
         Map<String, Double> result = new HashMap<>();
         raw.forEach((k, v) -> result.put(k, ((Number) v).doubleValue()));
         return result;
@@ -718,7 +773,7 @@ public class LambdaController {
     private static void unqualifyArn(Map<String, Object> configuration) {
         if (configuration.get("FunctionArn") instanceof String arn
                 && !"$LATEST".equals(configuration.get("Version"))) {
-            configuration.put("FunctionArn", arn.substring(0, arn.lastIndexOf(':')));
+            configuration.put("FunctionArn", LambdaArnUtils.unqualifiedArn(arn));
         }
     }
 

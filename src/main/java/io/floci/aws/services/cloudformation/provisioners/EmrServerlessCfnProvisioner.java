@@ -1,10 +1,9 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.ApiShapeConverter;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.emrserverless.EmrServerlessJobRunService;
 import io.floci.aws.services.emrserverless.EmrServerlessService;
@@ -13,9 +12,13 @@ import io.floci.aws.services.emrserverless.model.CreateApplicationRequest;
 import io.floci.aws.services.emrserverless.model.UpdateApplicationRequest;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,7 +44,10 @@ public class EmrServerlessCfnProvisioner implements CfnResourceProvisioner {
     private static final String TYPE = "AWS::EMRServerless::Application";
     /** What an in-place update is about to change, for {@link #rollbackUpdate} to put back. */
     static final String SNAPSHOT_ATTR = "__FlociEmrServerlessApplicationUpdateSnapshot";
-    private static final ObjectMapper MAPPER = new ObjectMapper().findAndRegisterModules();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapperBuilder()
+            // Jackson 2 found the parameter-names module on the classpath.
+            .enable(MapperFeature.DETECT_PARAMETER_NAMES)
+            .build();
     private static final String INITIAL_CAPACITY = "InitialCapacity";
     /** The settings UpdateApplication takes, which CreateApplication takes too, by their template names. */
     private static final List<String> SETTINGS = List.of("ReleaseLabel", "Architecture", "InitialCapacity",
@@ -127,26 +133,24 @@ public class EmrServerlessCfnProvisioner implements CfnResourceProvisioner {
         if (ctx.isUpdate()) {
             ReplacementCleanup.endRollbackRetry(r);
         }
-        Map<String, String> attributesBefore = new HashMap<>(r.getAttributes());
         JsonNode template = new CfnPropertyTypes.HandlerReader(ctx.engine()).read(TYPE, props);
         checkTemplate(template);
         Map<String, String> tags = tags(template);
         // A stack from before this type had a provisioner, or deployed while EMR Serverless was disabled, holds the
         // dispatcher's stub, which names no application: taking over its id is a create.
-        boolean stub = CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), attributesBefore);
+        boolean stub = CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), r.getAttributes());
         PropertyChanges changes = ctx.isUpdate() && !stub ? ctx.changes(TYPE, props) : null;
         if (changes != null && !changes.requiresReplacement()) {
             updateInPlace(r, ctx, template, changes, tags);
         } else {
             CreateApplicationRequest request = MAPPER.convertValue(settings(template, SETTINGS),
                     CreateApplicationRequest.class);
-            request.setName(template.path("Name").textValue());
-            request.setType(template.path("Type").textValue());
+            request.setName(template.path("Name").stringValue(null));
+            request.setType(template.path("Type").stringValue(null));
             request.setTags(tags.isEmpty() ? null : tags);
             request.setClientToken(UUID.randomUUID().toString());
             publish(r, applications.createApplication(request));
         }
-        ReplacementCleanup.record(r, ctx, attributesBefore);
     }
 
     /**
@@ -155,16 +159,11 @@ public class EmrServerlessCfnProvisioner implements CfnResourceProvisioner {
      * AWS's handler for EMR on EKS's virtual cluster refuses its {@code Arn}.
      */
     private static void checkTemplate(JsonNode template) {
-        String architecture = template.path("Architecture").textValue();
+        String architecture = template.path("Architecture").stringValue(null);
         if (architecture != null && !EmrServerlessService.ARCHITECTURES.contains(architecture)) {
             throw CfnPropertyTypes.modelValidation("#/Architecture: " + architecture + " is not a valid enum value)");
         }
-        for (String readOnly : READ_ONLY) {
-            if (template.has(readOnly)) {
-                throw new AwsException("InvalidRequest",
-                        readOnly + " is a ReadOnly property which cannot be specified in the template", 400);
-            }
-        }
+        CfnExceptions.refuseReadOnly(template, READ_ONLY);
     }
 
     /**
@@ -227,7 +226,7 @@ public class EmrServerlessCfnProvisioner implements CfnResourceProvisioner {
     private static ObjectNode restoring(Application live, ObjectNode update) {
         ObjectNode restore = MAPPER.createObjectNode();
         JsonNode held = MAPPER.valueToTree(live);
-        update.fieldNames().forEachRemaining(member -> {
+        update.propertyNames().iterator().forEachRemaining(member -> {
             JsonNode value = held.get(member);
             if (value != null && !value.isNull()) {
                 restore.set(member, SCHEDULER.equals(member) ? heldScheduler(value, update.get(member)) : value);
@@ -248,7 +247,7 @@ public class EmrServerlessCfnProvisioner implements CfnResourceProvisioner {
             return held;
         }
         ObjectNode restore = MAPPER.createObjectNode();
-        sent.fieldNames().forEachRemaining(member -> {
+        sent.propertyNames().iterator().forEachRemaining(member -> {
             if (held.has(member)) {
                 restore.set(member, held.get(member));
             }
@@ -258,15 +257,15 @@ public class EmrServerlessCfnProvisioner implements CfnResourceProvisioner {
 
     /** Puts back the settings and the tags the snapshot holds, each when the update got as far as changing it. */
     private void restore(JsonNode snapshot, boolean settingsChanged, boolean tagsTouched) {
-        String id = snapshot.path("applicationId").asText();
+        String id = JsonNodes.asText(snapshot.path("applicationId"));
         JsonNode settings = snapshot.path("settings");
         if (settingsChanged && !settings.isEmpty()) {
             jobRuns.updateApplication(id, MAPPER.convertValue(settings, UpdateApplicationRequest.class));
         }
         if (tagsTouched) {
             Map<String, String> tags = new LinkedHashMap<>();
-            snapshot.path("tags").properties().forEach(tag -> tags.put(tag.getKey(), tag.getValue().asText()));
-            reconcileTags(snapshot.path("arn").asText(), tags);
+            snapshot.path("tags").properties().forEach(tag -> tags.put(tag.getKey(), JsonNodes.asText(tag.getValue())));
+            reconcileTags(JsonNodes.asText(snapshot.path("arn")), tags);
         }
     }
 
@@ -318,12 +317,12 @@ public class EmrServerlessCfnProvisioner implements CfnResourceProvisioner {
     }
 
     private static String apiName(String name) {
-        return "LogTypeMap".equals(name) ? "logTypes" : CfnApiShapeConverter.lowerFirst(name);
+        return "LogTypeMap".equals(name) ? "logTypes" : ApiShapeConverter.lowerFirst(name);
     }
 
     private static ObjectNode keyed(JsonNode entries) {
         ObjectNode map = MAPPER.createObjectNode();
-        entries.forEach(entry -> map.set(entry.path("Key").asText(), apiShape("", entry.path("Value"))));
+        entries.forEach(entry -> map.set(JsonNodes.asText(entry.path("Key")), apiShape("", entry.path("Value"))));
         return map;
     }
 
@@ -335,7 +334,7 @@ public class EmrServerlessCfnProvisioner implements CfnResourceProvisioner {
 
     private static Map<String, String> tags(JsonNode template) {
         Map<String, String> tags = new LinkedHashMap<>();
-        template.path("Tags").forEach(tag -> tags.put(tag.path("Key").asText(), tag.path("Value").asText()));
+        template.path("Tags").forEach(tag -> tags.put(JsonNodes.asText(tag.path("Key")), JsonNodes.asText(tag.path("Value"))));
         return tags;
     }
 

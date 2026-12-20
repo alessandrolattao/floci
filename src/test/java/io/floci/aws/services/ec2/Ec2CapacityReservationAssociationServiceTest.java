@@ -1,9 +1,8 @@
 package io.floci.aws.services.ec2;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.ServiceConfigAccess;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
@@ -12,10 +11,13 @@ import io.floci.aws.services.ec2.model.Instance;
 import io.floci.aws.services.ec2.model.LaunchTemplateData;
 import io.floci.aws.services.ec2.model.Tag;
 import io.floci.aws.services.resourcegroups.ResourceGroupsService;
+import io.floci.aws.services.resourcegroupstagging.ResourceGroupsTaggingService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
 import java.time.Duration;
@@ -58,7 +60,7 @@ class Ec2CapacityReservationAssociationServiceTest {
     private static final String ACCOUNT = "111111111111";
     private static final String REGION = "us-east-1";
     private static final String FILE = "ec2-capacity-reservations.json";
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     @TempDir
     Path directory;
@@ -1054,7 +1056,7 @@ class Ec2CapacityReservationAssociationServiceTest {
             Ec2ImageCatalog catalog = new Ec2ImageCatalog();
             service = spy(new Ec2Service(config, null, null, new AmiImageResolver(catalog),
                     catalog, new Ec2InstanceTypeCatalog(), serviceFactory));
-            groups = spy(new ResourceGroupsService(factory, service));
+            groups = spy(new ResourceGroupsService(factory, service, mock(ResourceGroupsTaggingService.class)));
             // CDI Instance clashes with the EC2 Instance model.
             service.resourceGroupsServices = mock(jakarta.enterprise.inject.Instance.class);
             when(service.resourceGroupsServices.isResolvable()).thenReturn(true);

@@ -1,9 +1,5 @@
 package io.floci.aws.services.eks;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.CopyArchiveToContainerCmd;
@@ -23,25 +19,26 @@ import com.github.dockerjava.api.model.Info;
 import com.github.dockerjava.api.model.NetworkSettings;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.config.FlociCertificateAuthority;
+import io.floci.aws.config.TlsProxyServer;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsRegions;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.dns.ClientVpcs;
 import io.floci.aws.core.common.dns.DnsAnswer;
 import io.floci.aws.core.common.dns.DnsClientVpcSource.ClientVpc;
 import io.floci.aws.core.common.dns.DnsForwardingRule;
+import io.floci.aws.core.common.dns.DnsRecord;
 import io.floci.aws.core.common.docker.ContainerBuilder;
-import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerExec;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
+import io.floci.aws.core.common.docker.ContainerLiveness;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerReachableEndpoint;
 import io.floci.aws.core.common.docker.ContainerSpec;
-import io.floci.aws.core.common.docker.DockerHostResolver;
 import io.floci.aws.core.common.docker.PortAllocator;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ec2.AmiImageResolver;
 import io.floci.aws.services.ec2.Ec2ContainerManager;
@@ -52,6 +49,7 @@ import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.model.GroupIdentifier;
 import io.floci.aws.services.ec2.model.Instance;
 import io.floci.aws.services.ec2.model.InstanceNetworkInterface;
+import io.floci.aws.services.ec2.model.InstanceState;
 import io.floci.aws.services.ec2.model.LaunchTemplateData;
 import io.floci.aws.services.ec2.model.Placement;
 import io.floci.aws.services.ec2.model.Tag;
@@ -72,9 +70,14 @@ import io.floci.aws.services.eks.model.Nodegroup;
 import io.floci.aws.services.eks.model.OidcIdentity;
 import io.floci.aws.services.eks.model.ResourcesVpcConfig;
 import io.floci.aws.services.eks.model.StorageConfig;
+import io.floci.aws.testing.HelperShellFixture;
 import io.floci.aws.testing.ParallelLocks;
 import io.floci.aws.testing.ThreadStates;
 import io.floci.aws.testutil.LogCapture;
+import io.floci.core.docker.ContainerDetector;
+import io.floci.core.docker.DockerHostResolver;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageBackend;
 import jakarta.ws.rs.core.Response;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
@@ -91,6 +94,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -101,6 +107,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -113,16 +120,21 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 
 import static io.floci.aws.testing.InlineMocks.inlineMock;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -131,17 +143,23 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -399,6 +417,16 @@ class EksClusterManagerTest {
         assertFalse(args.contains("--disable-kube-proxy"));
     }
 
+    /**
+     * The API server dials kubelets directly, as EKS's does: k3s's agent tunnel only reaches k3s agents, and a node
+     * whose own kubelet registers it opens none.
+     */
+    @Test
+    void serverArgsDialKubeletsDirectly() {
+        assertTrue(EksClusterManager.buildServerArgs(false).contains("--egress-selector-mode=disabled"));
+        assertTrue(EksClusterManager.buildServerArgs(true).contains("--egress-selector-mode=disabled"));
+    }
+
     @Test
     void serverArgsDisableFlannelAndKubeProxyWhenRequested() {
         List<String> args = EksClusterManager.buildServerArgs(true);
@@ -438,6 +466,53 @@ class EksClusterManagerTest {
         assertTrue(script.contains("mount --make-rshared /"));
         assertTrue(script.contains("exec /bin/k3s"));
         assertFalse(script.contains("bash"), "the k3s image has no bash, only busybox sh");
+    }
+
+    @Test
+    void nodeEntrypointInAUserNamespaceLeavesTheRootCgroupAndSetsTheKubeletGate(@TempDir Path dir) throws Exception {
+        int exit = runNodeEntrypoint(dir, "         0       1001          1\n         1     165536      65536\n");
+
+        assertEquals(0, exit, HelperShellFixture.output(dir));
+        assertEquals(List.of("server", "--disable=traefik",
+                        "--kubelet-arg=feature-gates=KubeletInUserNamespace=true"),
+                Files.readAllLines(dir.resolve("k3s-args")), HelperShellFixture.output(dir));
+        // The kubelet cannot create kubepods beside processes in the root cgroup, and k3s does not
+        // move them itself in a user namespace.
+        assertEquals(List.of("1", "7"), Files.readAllLines(dir.resolve("cgroup/init/cgroup.procs")));
+        assertEquals("+cpuset +cpu +io +memory +pids\n",
+                Files.readString(dir.resolve("cgroup/cgroup.subtree_control")));
+    }
+
+    @Test
+    void nodeEntrypointOutsideAUserNamespaceOnlyStartsK3s(@TempDir Path dir) throws Exception {
+        int exit = runNodeEntrypoint(dir, "         0          0 4294967295\n");
+
+        assertEquals(0, exit, HelperShellFixture.output(dir));
+        assertEquals(List.of("server", "--disable=traefik"), Files.readAllLines(dir.resolve("k3s-args")),
+                HelperShellFixture.output(dir));
+        // On a rootful daemon k3s moves itself out of the root cgroup.
+        assertFalse(Files.exists(dir.resolve("cgroup/init")));
+        assertFalse(Files.exists(dir.resolve("cgroup/cgroup.subtree_control")));
+    }
+
+    /**
+     * Runs the node entrypoint as Floci starts it, with {@code uidMap} as the process's uid map, a cgroup v2
+     * root holding two processes, a mount that succeeds and a k3s that records its arguments.
+     */
+    private static int runNodeEntrypoint(Path dir, String uidMap) throws Exception {
+        Path cgroup = Files.createDirectory(dir.resolve("cgroup"));
+        Files.writeString(cgroup.resolve("cgroup.controllers"), "cpuset cpu io memory pids\n");
+        Files.writeString(cgroup.resolve("cgroup.procs"), "1\n7\n");
+        Path bin = Files.createDirectory(dir.resolve("bin"));
+        // echo is what xargs runs.
+        HelperShellFixture.linkHostTools(bin, List.of("grep", "mkdir", "xargs", "echo", "sed"));
+        HelperShellFixture.writeTool(bin, "mount", "exit 0\n");
+        HelperShellFixture.writeTool(bin, "k3s", "printf '%s\\n' \"$@\" > '" + dir.resolve("k3s-args") + "'\n");
+        String script = EksClusterManager.nodeEntrypointScript(
+                Files.writeString(dir.resolve("uid_map"), uidMap).toString(), cgroup.toString(),
+                bin.resolve("k3s").toString());
+        return HelperShellFixture.run(new String[]{"sh", "-c", script, "floci-k3s", "server", "--disable=traefik"},
+                dir, Map.of("PATH", bin.toString()));
     }
 
     @Test
@@ -501,17 +576,18 @@ class EksClusterManagerTest {
 
         manager.startCluster(cluster);
 
-        verify(builder).withLabels(Map.of(
-                "io.floci", "aws",
-                "io.floci.service", "eks",
-                "io.floci.resource-id", "my-cluster",
-                "io.floci.account", "000000000000",
-                "io.floci.region", "us-east-1",
-                "io.floci.eks.node-capacity", "m5.large:unbounded",
-                "io.floci.eks.default-storage-class", "false",
-                "io.floci.eks.shared-mounts", "true",
-                "io.floci.eks.pod-network", "flannel",
-                "io.floci.eks.service-lb", "true"));
+        verify(builder).withLabels(Map.ofEntries(
+                Map.entry("io.floci", "aws"),
+                Map.entry("io.floci.service", "eks"),
+                Map.entry("io.floci.resource-id", "my-cluster"),
+                Map.entry("io.floci.account", "000000000000"),
+                Map.entry("io.floci.region", "us-east-1"),
+                Map.entry("io.floci.eks.node-capacity", "m5.large:unbounded"),
+                Map.entry("io.floci.eks.default-storage-class", "false"),
+                Map.entry("io.floci.eks.shared-mounts", "true"),
+                Map.entry("io.floci.eks.pod-network", "flannel"),
+                Map.entry("io.floci.eks.service-lb", "true"),
+                Map.entry("io.floci.eks.egress-selector", "disabled")));
     }
 
     @ParameterizedTest
@@ -719,8 +795,8 @@ class EksClusterManagerTest {
 
     private static Container containerFromJson(String json) {
         try {
-            return new ObjectMapper().readValue(json, Container.class);
-        } catch (JsonProcessingException e) {
+            return JacksonConfig.jsonMapper().readValue(json, Container.class);
+        } catch (JacksonException e) {
             throw new IllegalStateException(e);
         }
     }
@@ -801,6 +877,55 @@ class EksClusterManagerTest {
                     + (serviceLb == null ? "" : ",\"io.floci.eks.service-lb\":\"" + serviceLb + "\"") + "}}");
         }
 
+        /**
+         * A node from before its API server dialled kubelets directly, of a cluster with Auto Mode compute on, is
+         * replaced on its volume: the Auto Mode nodes whose own kubelet registers them can't be reached through
+         * k3s's agent tunnel.
+         */
+        @Test
+        void replacesATunnellingSurvivorOfAClusterWithAutoModeCompute() {
+            when(lifecycleManager.findByName("floci-eks-demo")).thenReturn(Optional.of(survivorWithEgress("cid-old",
+                    null)));
+            when(lifecycleManager.adopt(eq("cid-old"), eq(List.of(6443)), any()))
+                    .thenReturn(new ContainerInfo("cid-old", Map.of(), Map.of(6443, 6440)));
+            stubFreshStart("cid-new", 6440);
+
+            Cluster cluster = computeCluster(true);
+            manager.restoreCluster(cluster);
+
+            assertEquals("cid-new", cluster.getContainerId());
+            verify(lifecycleManager, never()).removeVolume(anyString());
+        }
+
+        /** A node that dials kubelets directly is kept, as is any node of a cluster without Auto Mode compute. */
+        @ParameterizedTest
+        @CsvSource(value = {"true,disabled", "false,NULL"}, nullValues = "NULL")
+        void keepsASurvivorThatDialsKubeletsDirectlyOrHasNoAutoModeCompute(boolean compute, String egress) {
+            when(lifecycleManager.findByName("floci-eks-demo")).thenReturn(Optional.of(survivorWithEgress("cid-1",
+                    egress)));
+            when(lifecycleManager.adopt(eq("cid-1"), eq(List.of(6443)), any()))
+                    .thenReturn(new ContainerInfo("cid-1", Map.of(), Map.of(6443, 6440)));
+
+            Cluster cluster = computeCluster(compute);
+            manager.restoreCluster(cluster);
+
+            assertEquals("cid-1", cluster.getContainerId());
+            verify(lifecycleManager, never()).create(any());
+        }
+
+        private Cluster computeCluster(boolean compute) {
+            Cluster cluster = cluster();
+            cluster.setComputeConfig(new ComputeConfig(compute, List.of("general-purpose"),
+                    "arn:aws:iam::000000000000:role/auto-node"));
+            return cluster;
+        }
+
+        private Container survivorWithEgress(String id, String egress) {
+            return containerFromJson("{\"Id\":\"" + id + "\",\"Labels\":{"
+                    + "\"io.floci.eks.node-capacity\":\"m5.large:unbounded\",\"io.floci.eks.shared-mounts\":\"true\""
+                    + (egress == null ? "" : ",\"io.floci.eks.egress-selector\":\"" + egress + "\"") + "}}");
+        }
+
         /** A node runs ServiceLB unless load balancing is on: one started otherwise is replaced on its volume. */
         @ParameterizedTest
         @CsvSource(value = {"true,NULL", "true,true", "false,false"}, nullValues = "NULL")
@@ -844,6 +969,29 @@ class EksClusterManagerTest {
             assertEquals(without, manager.runsWithoutServiceLb(cluster));
         }
 
+        /**
+         * The prefixes a running node hands its pods are those its pod network label names, not those the cluster
+         * leases: a node started on k3s's network, or for an external CNI, holds its lease but hands out none.
+         */
+        @Test
+        void aNodesRunningPodPrefixesAreThoseOfThePodNetworkItWasStartedWith() {
+            Cluster cluster = cluster();
+            cluster.setDockerName("floci-eks-demo");
+            cluster.setNodePodPrefixes(List.of("10.0.1.240/28", "10.0.1.224/28"));
+            when(lifecycleManager.findByName("floci-eks-demo"))
+                    .thenReturn(Optional.of(survivingVpcPodNode("cid-1", "10.0.1.240/28,10.0.1.224/28")));
+
+            assertEquals(List.of("10.0.1.240/28", "10.0.1.224/28"), manager.runningPodPrefixes(cluster));
+
+            when(lifecycleManager.findByName("floci-eks-demo")).thenReturn(Optional.of(containerFromJson(
+                    "{\"Id\":\"cid-1\",\"Labels\":{\"io.floci.eks.pod-network\":\"flannel\"}}")));
+            assertEquals(List.of(), manager.runningPodPrefixes(cluster));
+
+            // Not found, as a failed Docker lookup is too: unknown, not k3s's network.
+            when(lifecycleManager.findByName("floci-eks-demo")).thenReturn(Optional.empty());
+            assertNull(manager.runningPodPrefixes(cluster));
+        }
+
         private void stubFreshStart(String containerId, int allocatedPort) {
             when(lifecycleManager.create(any())).thenReturn(containerId);
             when(lifecycleManager.startCreated(any(), any()))
@@ -882,6 +1030,134 @@ class EksClusterManagerTest {
             manager.restoreCluster(cluster);
 
             verify(lifecycleManager).adopt("cid-1", List.of(6443), Optional.of("eks-net"));
+        }
+
+        /** An adopted node whose container exited without Floci stopping it is adopted again, k3s crashing say. */
+        @Test
+        void aNodeThatExitedByItselfIsStartedAgain() {
+            Ec2Service ec2 = Mockito.mock(Ec2Service.class);
+            manager.setEc2Service(ec2);
+            Cluster cluster = adoptedNode("cid-1");
+            when(lifecycleManager.probeContainer("cid-1")).thenReturn(ContainerLiveness.NOT_RUNNING);
+
+            manager.onNodeContainerExit(cluster, "cid-1", 1);
+
+            verify(lifecycleManager, times(2)).adopt("cid-1", List.of(6443), Optional.empty());
+            assertEquals("cid-1", cluster.getContainerId());
+            // Its attached volumes' devices are made again in the started container.
+            verify(ec2).restoreAttachedVolumesForInstance(anyString(),
+                    argThat(node -> "cid-1".equals(node.getDockerContainerId())));
+            // Its setup waits for its API server again, and the readiness poller is to finalize it.
+            assertTrue(manager.awaitingGuestSetup("cid-1"));
+            assertTrue(manager.nodeRestarted(cluster));
+            long first = manager.nodeRestart(cluster);
+            // Exiting again while the poller finalizes the first restart is a restart of its own, which stays.
+            manager.onNodeContainerExit(cluster, "cid-1", 1);
+            long second = manager.nodeRestart(cluster);
+            assertNotEquals(first, second);
+            manager.restartedNodeFinalized(cluster, first);
+            assertEquals(second, manager.nodeRestart(cluster));
+            manager.restartedNodeFinalized(cluster, second);
+            assertFalse(manager.nodeRestarted(cluster));
+        }
+
+        /** A node running again by the time its exit is seen, started outside Floci, isn't adopted again. */
+        @Test
+        void aNodeRunningAgainIsNotAdoptedAgain() {
+            Ec2Service ec2 = Mockito.mock(Ec2Service.class);
+            manager.setEc2Service(ec2);
+            Cluster cluster = adoptedNode("cid-1");
+            when(lifecycleManager.probeContainer("cid-1")).thenReturn(ContainerLiveness.RUNNING);
+
+            manager.onNodeContainerExit(cluster, "cid-1", 1);
+
+            verify(lifecycleManager, times(1)).adopt("cid-1", List.of(6443), Optional.empty());
+            // Started outside Floci, it still lost its volumes' devices and the setup executed in it.
+            verify(ec2).restoreAttachedVolumesForInstance(anyString(),
+                    argThat(node -> "cid-1".equals(node.getDockerContainerId())));
+            assertTrue(manager.awaitingGuestSetup("cid-1"));
+            assertTrue(manager.nodeRestarted(cluster));
+            // A cluster deleted meanwhile has nothing left to finalize.
+            manager.stopCluster(cluster);
+            assertFalse(manager.nodeRestarted(cluster));
+        }
+
+        /** The node of a cluster Floci stopped, deleted or replaced, isn't started again; nor one Docker can't see. */
+        @Test
+        void aNodeFlociStoppedIsNotStartedAgain() {
+            Cluster cluster = adoptedNode("cid-1");
+            when(lifecycleManager.probeContainer("cid-1")).thenReturn(ContainerLiveness.NOT_RUNNING);
+            manager.stopCluster(cluster);
+
+            manager.onNodeContainerExit(cluster, "cid-1", 137);
+
+            verify(lifecycleManager, times(1)).adopt("cid-1", List.of(6443), Optional.empty());
+            assertFalse(manager.nodeRestarted(cluster));
+
+            Cluster other = adoptedNode("cid-1");
+            when(lifecycleManager.probeContainer("cid-1")).thenReturn(ContainerLiveness.UNKNOWN);
+            manager.onNodeContainerExit(other, "cid-1", 1);
+            verify(lifecycleManager, times(2)).adopt("cid-1", List.of(6443), Optional.empty());
+        }
+
+        /** A node Floci let go of, as at a shutdown that leaves it running, isn't started again when it exits. */
+        @Test
+        void aDetachedNodeIsNotStartedAgain() {
+            Cluster cluster = adoptedNode("cid-1");
+            when(lifecycleManager.probeContainer("cid-1")).thenReturn(ContainerLiveness.NOT_RUNNING);
+            manager.detachCluster(cluster);
+
+            manager.onNodeContainerExit(cluster, "cid-1", 0);
+
+            verify(lifecycleManager, times(1)).adopt("cid-1", List.of(6443), Optional.empty());
+            assertFalse(manager.nodeRestarted(cluster));
+        }
+
+        /** A cluster made again under a deleted one's name doesn't inherit the deleted one's restarts. */
+        @Test
+        void aClusterMadeAgainUnderTheNameHasItsOwnRestarts() {
+            Cluster cluster = adoptedNode("cid-1");
+            when(lifecycleManager.probeContainer("cid-1")).thenReturn(ContainerLiveness.NOT_RUNNING);
+            for (int i = 0; i <= EksClusterManager.MAX_NODE_RESTARTS; i++) {
+                manager.onNodeContainerExit(cluster, "cid-1", 1);
+            }
+            manager.stopCluster(cluster);
+
+            // Its own node container, which is started again on its first exit.
+            Cluster again = adoptedNode("cid-2");
+            when(lifecycleManager.probeContainer("cid-2")).thenReturn(ContainerLiveness.NOT_RUNNING);
+            manager.onNodeContainerExit(again, "cid-2", 1);
+
+            verify(lifecycleManager, times(1 + EksClusterManager.MAX_NODE_RESTARTS))
+                    .adopt("cid-1", List.of(6443), Optional.empty());
+            verify(lifecycleManager, times(2)).adopt("cid-2", List.of(6443), Optional.empty());
+        }
+
+        /** A node that keeps exiting is started again three times within ten minutes, then left stopped. */
+        @Test
+        void aNodeThatKeepsExitingIsLeftStoppedAfterThreeRestarts() {
+            Cluster cluster = adoptedNode("cid-1");
+            when(lifecycleManager.probeContainer("cid-1")).thenReturn(ContainerLiveness.NOT_RUNNING);
+
+            for (int i = 0; i < 5; i++) {
+                manager.onNodeContainerExit(cluster, "cid-1", 1);
+            }
+
+            verify(lifecycleManager, times(1 + EksClusterManager.MAX_NODE_RESTARTS))
+                    .adopt("cid-1", List.of(6443), Optional.empty());
+        }
+
+        private Cluster adoptedNode(String containerId) {
+            when(lifecycleManager.findByName("floci-eks-demo"))
+                    .thenReturn(Optional.of(survivingContainer(containerId)));
+            when(lifecycleManager.adopt(containerId, List.of(6443), Optional.empty()))
+                    .thenReturn(new ContainerInfo(containerId, Map.of(), Map.of(6443, 6512)));
+            Cluster cluster = cluster();
+            manager.restoreCluster(cluster);
+            // Its setup ran once its API server answered, as a restart's adoption has it run.
+            manager.setUpGuest(cluster);
+            assertFalse(manager.awaitingGuestSetup(containerId));
+            return cluster;
         }
 
         @Test
@@ -1633,6 +1909,36 @@ class EksClusterManagerTest {
             assertEquals("cid-new", cluster.getContainerId());
             assertEquals("https://localhost:6457", cluster.getEndpoint());
             verify(portAllocator, never()).allocate(6440, 6499);
+        }
+
+        /**
+         * A node this process recreates, as one restarted after it exited by itself whose survivor can't be adopted,
+         * still holds the endpoint's port from its adoption: it keeps it, rather than finding it taken by its own
+         * cluster, without ever releasing it for another to take.
+         */
+        @Test
+        void recreatingANodeThisProcessAdoptedKeepsTheApiServerPortItHolds() {
+            when(lifecycleManager.findByName("floci-eks-demo"))
+                    .thenReturn(Optional.of(survivingContainer("cid-1")));
+            when(lifecycleManager.adopt("cid-1", List.of(6443), Optional.empty()))
+                    .thenThrow(new RuntimeException("the survivor did not start"));
+            stubFreshStart("cid-new", 6440);
+            // The allocator refuses the port to anyone else, as this process reserved it for the cluster.
+            when(portAllocator.allocateIfFree(6457)).thenReturn(OptionalInt.empty());
+            when(portAllocator.keepIfFree(6457)).thenReturn(OptionalInt.of(6457));
+            Cluster cluster = cluster();
+            cluster.setEndpoint("https://localhost:6457");
+            cluster.setHostPort(6457);
+
+            manager.restoreCluster(cluster);
+
+            assertEquals("cid-new", cluster.getContainerId());
+            assertEquals(6457, cluster.getHostPort());
+            assertEquals("https://localhost:6457", cluster.getEndpoint());
+            verify(builder).withPortBinding(6443, 6457);
+            verify(portAllocator, never()).allocate(6440, 6499);
+            // Kept in one step, never released for another cluster to take.
+            verify(portAllocator, never()).release(6457);
         }
 
         @Test
@@ -2857,7 +3163,7 @@ class EksClusterManagerTest {
             dockerHostResolver = Mockito.mock(DockerHostResolver.class);
             when(dockerHostResolver.resolve()).thenReturn("floci-host");
 
-            capturedCmds = new ArrayList<>();
+            capturedCmds = new CopyOnWriteArrayList<>();
             ExecCreateCmd execCreate = Mockito.mock(ExecCreateCmd.class, Mockito.withSettings().defaultAnswer(Mockito.RETURNS_SELF));
             ExecCreateCmdResponse execResponse = Mockito.mock(ExecCreateCmdResponse.class);
             when(execResponse.getId()).thenReturn("exec-123");
@@ -2938,6 +3244,166 @@ class EksClusterManagerTest {
 
             assertEquals(1, capturedCmds.size());
             assertArrayEquals(EksPodNetworkRouting.buildPodIdentityRemoveCommand(), capturedCmds.get(0));
+        }
+
+        /**
+         * A node that stands for EKS Auto Mode's nodes answers without the add-on, as AWS pre-installs the agent on Auto
+         * Mode clusters. Once compute is off it stops answering when it next starts, as after a preserved add-on.
+         */
+        @Test
+        void anAutoModeNodeForwardsWithoutTheAgentAddonAndStopsAtItsNextStartOnceComputeIsOff() {
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            Cluster cluster = autoModeCluster(true);
+
+            manager.configurePodIdentityForward(cluster, "cid-1");
+            cluster.setComputeConfig(new ComputeConfig(false, List.of(), null));
+            manager.configurePodIdentityForward(cluster, "cid-1");
+
+            assertEquals(2, capturedCmds.size());
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "floci-host", 4566),
+                    capturedCmds.get(0));
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityRemoveCommand(), capturedCmds.get(1));
+        }
+
+        /** Turning compute on reaches the node that stands for Auto Mode's nodes, and no worker: their state is the same. */
+        @Test
+        void turningComputeOnForwardsTheAutoModeNodeAndLeavesWorkersAlone() {
+            runningCluster();
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            manager.instanceNetworkReady(workerNode("i-mng", "test-cluster", "000000000000", "eu-central-1"),
+                    "10.10.0.2");
+            awaitCommands(1);
+            capturedCmds.clear();
+            Cluster cluster = autoModeCluster(true);
+            cluster.setContainerId("cid-1");
+
+            manager.autoModeComputeTurnedOn(cluster);
+
+            assertEquals(1, capturedCmds.size());
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "floci-host", 4566),
+                    capturedCmds.get(0));
+            verify(dockerClient, times(1)).execCreateCmd("worker-i-mng");
+        }
+
+        /**
+         * Turning compute on leaves a node kept from before compute as it is: the forward the add-on set up, left by a
+         * {@code DeleteAddon} with {@code preserve}, stays, as the agent EKS leaves running does.
+         */
+        @Test
+        void turningComputeOnLeavesTheForwardAPreservedAddonLeftOnANodeKeptFromBeforeCompute() {
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(true);
+            Cluster cluster = autoModeCluster(false);
+            cluster.setCreatedWithAutoModeCompute(false);
+            cluster.setContainerId("cid-1");
+            manager.configurePodIdentityForward(cluster, "cid-1");
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            cluster.setComputeConfig(new ComputeConfig(true, List.of("general-purpose"),
+                    "arn:aws:iam::000000000000:role/auto-node"));
+
+            manager.autoModeComputeTurnedOn(cluster);
+
+            assertEquals(1, capturedCmds.size());
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "floci-host", 4566),
+                    capturedCmds.get(0));
+        }
+
+        /** A failed read of the stored cluster leaves the node as it is rather than deciding from a stale copy. */
+        @Test
+        void aFailedReadOfTheStoredClusterLeavesTheForwardAsItIs() {
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            Cluster stale = autoModeCluster(false);
+            stale.setContainerId("cid-1");
+            EksService eksService = Mockito.mock(EksService.class);
+            when(eksService.findAuthenticationCluster(any(), any(), eq("test-cluster")))
+                    .thenThrow(new IllegalStateException("store unavailable"));
+            @SuppressWarnings("unchecked")
+            jakarta.enterprise.inject.Instance<EksService> eksServiceInstance =
+                    Mockito.mock(jakarta.enterprise.inject.Instance.class);
+            when(eksServiceInstance.get()).thenReturn(eksService);
+            manager.eksServiceInstance = eksServiceInstance;
+
+            manager.podIdentityAgentChanged(stale);
+
+            assertEquals(List.of(), capturedCmds);
+        }
+
+        /** The add-on alone decides when it is stored: a failed read of the stored cluster doesn't hold the forward back. */
+        @Test
+        void aStoredAddonForwardsEvenWhenTheStoredClusterCantBeRead() {
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(true);
+            Cluster cluster = autoModeCluster(false);
+            cluster.setContainerId("cid-1");
+            EksService eksService = Mockito.mock(EksService.class);
+            when(eksService.findAuthenticationCluster(any(), any(), eq("test-cluster")))
+                    .thenThrow(new IllegalStateException("store unavailable"));
+            @SuppressWarnings("unchecked")
+            jakarta.enterprise.inject.Instance<EksService> eksServiceInstance =
+                    Mockito.mock(jakarta.enterprise.inject.Instance.class);
+            when(eksServiceInstance.get()).thenReturn(eksService);
+            manager.eksServiceInstance = eksServiceInstance;
+
+            manager.configurePodIdentityForward(cluster, "cid-1");
+
+            assertEquals(1, capturedCmds.size());
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "floci-host", 4566),
+                    capturedCmds.get(0));
+        }
+
+        /** A worker carrying the node-pool tag but not Auto Mode's launch tag follows the add-on. */
+        @Test
+        void aWorkerWithOnlyTheNodePoolTagNeedsTheAgentAddon() {
+            Instance instance = new Instance();
+            instance.setTags(List.of(new Tag(EksAutoModeCompute.POOL_TAG, "general-purpose")));
+            assertFalse(EksClusterManager.autoModeNode(instance));
+            instance.setTags(List.of(new Tag(EksAutoModeCompute.POOL_TAG, "general-purpose"),
+                    new Tag(EksAutoModeCompute.MANAGED_LAUNCH_TAG, EksAutoModeCompute.MANAGED_LAUNCH)));
+            assertTrue(EksClusterManager.autoModeNode(instance));
+        }
+
+        /**
+         * The node follows the cluster as stored, not the copy a caller read before a concurrent UpdateClusterConfig
+         * turned compute on: a DeleteAddon racing it doesn't take the forward away.
+         */
+        @Test
+        void theForwardFollowsTheClusterAsStoredNotAStaleCopy() {
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            Cluster stale = autoModeCluster(false);
+            stale.setContainerId("cid-1");
+            Cluster stored = autoModeCluster(true);
+            EksService eksService = Mockito.mock(EksService.class);
+            when(eksService.findAuthenticationCluster(any(), any(), eq("test-cluster"))).thenReturn(Optional.of(stored));
+            @SuppressWarnings("unchecked")
+            jakarta.enterprise.inject.Instance<EksService> eksServiceInstance =
+                    Mockito.mock(jakarta.enterprise.inject.Instance.class);
+            when(eksServiceInstance.get()).thenReturn(eksService);
+            manager.eksServiceInstance = eksServiceInstance;
+
+            manager.podIdentityAgentChanged(stale);
+
+            assertEquals(1, capturedCmds.size());
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "floci-host", 4566),
+                    capturedCmds.get(0));
+        }
+
+        /** A cluster that turned compute on later keeps its node as it was, so that node still needs the add-on. */
+        @Test
+        void aNodeKeptFromBeforeComputeWasTurnedOnNeedsTheAgentAddon() {
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            Cluster cluster = autoModeCluster(true);
+            cluster.setCreatedWithAutoModeCompute(false);
+
+            manager.configurePodIdentityForward(cluster, "cid-1");
+
+            assertEquals(1, capturedCmds.size());
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityRemoveCommand(), capturedCmds.get(0));
+        }
+
+        private Cluster autoModeCluster(boolean compute) {
+            Cluster cluster = cluster();
+            cluster.setComputeConfig(new ComputeConfig(compute, List.of("general-purpose"),
+                    "arn:aws:iam::000000000000:role/auto-node"));
+            cluster.setCreatedWithAutoModeCompute(true);
+            return cluster;
         }
 
         @Test
@@ -3024,6 +3490,305 @@ class EksClusterManagerTest {
                     Arrays.asList(warnings.getFirst().getParameters()));
         }
 
+        private Instance workerNode(String instanceId, String clusterName, String ownerId, String region) {
+            Instance instance = new Instance();
+            instance.setInstanceId(instanceId);
+            instance.setOwnerId(ownerId);
+            instance.setRegion(region);
+            instance.setDockerContainerId("worker-" + instanceId);
+            instance.setTags(new ArrayList<>(List.of(new Tag("kubernetes.io/cluster/" + clusterName, "owned"))));
+            return instance;
+        }
+
+        private Cluster runningCluster() {
+            Cluster cluster = cluster();
+            cluster.setArn("arn:aws:eks:eu-central-1:000000000000:cluster/test-cluster");
+            manager.markRunning(cluster);
+            return cluster;
+        }
+
+        /** Worker forwards run in the background: waits until {@code count} commands ran. */
+        private void awaitCommands(int count) {
+            await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(20))
+                    .untilAsserted(() -> assertEquals(count, capturedCmds.size()));
+        }
+
+        /**
+         * A worker node's namespace coming up, an EC2 instance the cluster owns, gets the forward to Floci at the
+         * address the instance reaches it on, as the cluster's own node gets it, while the agent is installed: on EKS
+         * every node of the cluster answers the Pod Identity address.
+         */
+        @Test
+        void aWorkerNodeOfTheClusterForwardsThePodIdentityAddressToFloci() {
+            runningCluster();
+
+            manager.instanceNetworkReady(workerNode("i-worker1", "test-cluster", "000000000000", "eu-central-1"),
+                    "10.10.0.2");
+
+            awaitCommands(1);
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "10.10.0.2", 4566),
+                    capturedCmds.get(0));
+            verify(dockerClient).execCreateCmd("worker-i-worker1");
+        }
+
+        /** A node EKS Auto Mode launched runs the agent built in: it answers without the add-on. */
+        @Test
+        void aWorkerAutoModeLaunchedForwardsWithoutTheAgentAddon() {
+            runningCluster();
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            Instance autoModeNode = workerNode("i-auto", "test-cluster", "000000000000", "eu-central-1");
+            autoModeNode.getTags().add(new Tag(EksAutoModeCompute.MANAGED_LAUNCH_TAG, EksAutoModeCompute.MANAGED_LAUNCH));
+
+            manager.instanceNetworkReady(autoModeNode, "10.10.0.2");
+
+            awaitCommands(1);
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "10.10.0.2", 4566),
+                    capturedCmds.get(0));
+            verify(dockerClient).execCreateCmd("worker-i-auto");
+        }
+
+        /** Instances of another cluster, account or Region, shared ones, or nodes without the agent get no forward. */
+        @Test
+        void onlyTheClustersOwnWorkerNodesGetTheForwardAndOnlyWithTheAgent() {
+            runningCluster();
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+
+            manager.instanceNetworkReady(workerNode("i-a", "other-cluster", "000000000000", "eu-central-1"), "10.10.0.2");
+            manager.instanceNetworkReady(workerNode("i-b", "test-cluster", "111111111111", "eu-central-1"), "10.10.0.2");
+            manager.instanceNetworkReady(workerNode("i-c", "test-cluster", "000000000000", "eu-west-1"), "10.10.0.2");
+            Instance shared = workerNode("i-d", "test-cluster", "000000000000", "eu-central-1");
+            shared.setTags(new ArrayList<>(List.of(new Tag("kubernetes.io/cluster/test-cluster", "shared"))));
+            manager.instanceNetworkReady(shared, "10.10.0.2");
+            manager.instanceNetworkReady(workerNode("i-e", "test-cluster", "000000000000", "eu-central-1"), "10.10.0.2");
+
+            awaitCommands(1);
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityRemoveCommand(), capturedCmds.get(0));
+            verify(dockerClient).execCreateCmd("worker-i-e");
+            verify(dockerClient, never()).execCreateCmd("worker-i-a");
+            verify(dockerClient, never()).execCreateCmd("worker-i-b");
+            verify(dockerClient, never()).execCreateCmd("worker-i-c");
+            verify(dockerClient, never()).execCreateCmd("worker-i-d");
+        }
+
+        /**
+         * With a network helper, a worker's forward runs in the instance's network namespace from it, as EC2 programs
+         * the instance's routes there (an EC2 workload isn't privileged, and one whose security groups are enforced
+         * lives in its helper's namespace), to the address EC2 gives when it is set up.
+         */
+        @Test
+        void aWorkersForwardRunsInItsNamespaceFromTheNetworkHelperToFlocisAddressThen() {
+            runningCluster();
+            Ec2Service ec2 = Mockito.mock(Ec2Service.class);
+            when(ec2.runInInstanceNetworkNamespace(any(), anyString(), anyInt()))
+                    .thenReturn(Optional.of(new ContainerExec.Result(0, "", "", false)));
+            when(ec2.flociHostFor(any())).thenReturn("10.10.0.2");
+            manager.setEc2Service(ec2);
+            Instance worker = workerNode("i-vpc", "test-cluster", "000000000000", "eu-central-1");
+
+            // Told the Docker host, as a worker restored before Floci attached itself to its VPC network again is.
+            manager.instanceNetworkReady(worker, "floci-host");
+
+            verify(ec2, timeout(10_000)).runInInstanceNetworkNamespace(worker,
+                    EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "10.10.0.2", 4566)[2], 30);
+            assertTrue(capturedCmds.isEmpty(), "nothing runs in the instance's own container");
+        }
+
+        /** A worker whose address can't be read now keeps the one it was told; nothing is thrown. */
+        @Test
+        void aWorkerWhoseAddressCannotBeReadNowKeepsTheOneItWasTold() {
+            runningCluster();
+            Ec2Service ec2 = Mockito.mock(Ec2Service.class);
+            when(ec2.runInInstanceNetworkNamespace(any(), anyString(), anyInt())).thenReturn(Optional.empty());
+            when(ec2.flociHostFor(any())).thenThrow(new IllegalStateException("container gone"));
+            manager.setEc2Service(ec2);
+
+            manager.instanceNetworkReady(workerNode("i-gone", "test-cluster", "000000000000", "eu-central-1"),
+                    "10.10.0.2");
+
+            awaitCommands(1);
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "10.10.0.2", 4566),
+                    capturedCmds.get(0));
+        }
+
+        /**
+         * EC2 restores its running instances before EKS adopts its clusters, and a worker may come up while its
+         * cluster is being adopted: a worker seen while its cluster isn't running gets the forward once the cluster
+         * runs.
+         */
+        @Test
+        void aWorkerSeenBeforeItsClusterRunsGetsTheForwardOnceTheClusterRuns() {
+            Cluster cluster = cluster();
+            cluster.setArn("arn:aws:eks:eu-central-1:000000000000:cluster/test-cluster");
+
+            manager.instanceNetworkReady(workerNode("i-early", "test-cluster", "000000000000", "eu-central-1"),
+                    "10.10.0.2");
+            assertTrue(capturedCmds.isEmpty());
+
+            manager.markRunning(cluster);
+
+            awaitCommands(1);
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "10.10.0.2", 4566),
+                    capturedCmds.get(0));
+            verify(dockerClient).execCreateCmd("worker-i-early");
+        }
+
+        /**
+         * On the VPC pod network a worker's pods may take addresses from the cluster VPC's range, so its forward takes
+         * requests from that range as well as the cluster's pod CIDR.
+         */
+        @Test
+        void aWorkerOnTheVpcPodNetworkTakesRequestsFromTheClustersVpcToo() {
+            when(eks.vpcPodNetwork()).thenReturn(true);
+            Cluster cluster = cluster();
+            cluster.setArn("arn:aws:eks:eu-central-1:000000000000:cluster/test-cluster");
+            ResourcesVpcConfig vpcConfig = new ResourcesVpcConfig();
+            vpcConfig.setVpcId("vpc-1");
+            vpcConfig.setSubnetIds(List.of("subnet-1"));
+            cluster.setResourcesVpcConfig(vpcConfig);
+            cluster.setNodePrivateIp("10.0.1.25");
+            cluster.setNodePodPrefixes(new ArrayList<>(List.of("10.0.1.224/28")));
+            Ec2Service ec2 = Mockito.mock(Ec2Service.class);
+            when(ec2.effectiveVpcCidr(anyString(), anyString(), eq("vpc-1"))).thenReturn(Optional.of("10.0.0.0/16"));
+            when(ec2.runInInstanceNetworkNamespace(any(), anyString(), anyInt())).thenReturn(Optional.empty());
+            when(ec2.flociHostFor(any())).thenReturn("10.10.0.2");
+            manager.setEc2Service(ec2);
+            manager.markRunning(cluster);
+
+            manager.instanceNetworkReady(workerNode("i-vpc", "test-cluster", "000000000000", "eu-central-1"),
+                    "10.10.0.2");
+
+            awaitCommands(1);
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(
+                    EksPodNetworkRouting.DEFAULT_POD_CIDR + ",10.0.0.0/16", "10.10.0.2", 4566), capturedCmds.get(0));
+        }
+
+        /**
+         * A run acts on the cluster running under its cluster's name when it runs: the add-on calls hand over the
+         * cluster as stored, a different object from the one that started running, and still reach the workers.
+         */
+        @Test
+        void theAgentChangingReachesTheWorkersThroughTheStoredCluster() {
+            Cluster running = runningCluster();
+            manager.instanceNetworkReady(workerNode("i-w", "test-cluster", "000000000000", "eu-central-1"), "10.10.0.2");
+            awaitCommands(1);
+            capturedCmds.clear();
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            Cluster stored = cluster();
+            stored.setArn(running.getArn());
+
+            manager.podIdentityAgentChanged(stored);
+
+            awaitCommands(1);
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityRemoveCommand(), capturedCmds.get(0));
+        }
+
+        /**
+         * The cluster node's guest setup sets its workers up again, with the address read then: one set up when the
+         * cluster started running may have been given an address read before Floci attached itself to its VPC networks
+         * again.
+         */
+        @Test
+        void theClusterNodesSetupSetsItsWorkersUpAgainWithTheAddressReadThen() {
+            Cluster cluster = runningCluster();
+            Ec2Service ec2 = Mockito.mock(Ec2Service.class);
+            when(ec2.runInInstanceNetworkNamespace(any(), anyString(), anyInt())).thenReturn(Optional.empty());
+            when(ec2.flociHostFor(any())).thenReturn("floci-host");
+            manager.setEc2Service(ec2);
+            manager.instanceNetworkReady(workerNode("i-w", "test-cluster", "000000000000", "eu-central-1"), "floci-host");
+            awaitCommands(1);
+            when(ec2.flociHostFor(any())).thenReturn("10.10.0.2");
+
+            manager.configurePodIdentityForward(cluster, "cid-1");
+
+            awaitCommands(3);
+            verify(dockerClient, Mockito.times(2)).execCreateCmd("worker-i-w");
+            assertTrue(capturedCmds.stream().anyMatch(c -> Arrays.equals(c,
+                    EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "10.10.0.2", 4566))));
+        }
+
+        /**
+         * A restored cluster may run under the Docker name an older Floci gave it, while the cluster the add-on calls
+         * hand over, as stored, has none: its workers are still found by account, Region and name.
+         */
+        @Test
+        void theAgentChangingReachesTheWorkersOfAClusterRunningUnderAnOlderDockerName() {
+            Cluster running = cluster();
+            running.setArn("arn:aws:eks:eu-central-1:000000000000:cluster/test-cluster");
+            running.setDockerName("floci-eks-test-cluster");
+            manager.markRunning(running);
+            manager.instanceNetworkReady(workerNode("i-w", "test-cluster", "000000000000", "eu-central-1"), "10.10.0.2");
+            awaitCommands(1);
+            capturedCmds.clear();
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            Cluster stored = cluster();
+            stored.setArn(running.getArn());
+
+            manager.podIdentityAgentChanged(stored);
+
+            awaitCommands(1);
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityRemoveCommand(), capturedCmds.get(0));
+        }
+
+        /**
+         * A reboot's namespace event can arrive after the instance was terminated: a terminated worker, or one not
+         * running, is not taken back, so later runs don't keep trying a container that is gone.
+         */
+        @Test
+        void aTerminatedWorkersLateNamespaceEventDoesNotBringItBack() {
+            Cluster cluster = runningCluster();
+            Instance terminated = workerNode("i-term", "test-cluster", "000000000000", "eu-central-1");
+            terminated.setState(InstanceState.running());
+            manager.instanceNetworkReady(terminated, "10.10.0.2");
+            awaitCommands(1);
+            terminated.setState(InstanceState.shuttingDown());
+            manager.instanceNetworkGone(terminated);
+            Instance stopped = workerNode("i-stopped", "test-cluster", "000000000000", "eu-central-1");
+            stopped.setState(InstanceState.stopped());
+
+            terminated.setState(InstanceState.running());
+            manager.instanceNetworkReady(terminated, "10.10.0.2");
+            manager.instanceNetworkReady(stopped, "10.10.0.2");
+            assertNull(manager.podIdentityWorker(terminated));
+            assertNull(manager.podIdentityWorker(stopped));
+            Instance running = workerNode("i-running", "test-cluster", "000000000000", "eu-central-1");
+            running.setState(InstanceState.running());
+            manager.instanceNetworkReady(running, "10.10.0.2");
+            awaitCommands(2);
+            capturedCmds.clear();
+
+            manager.podIdentityAgentChanged(cluster);
+
+            // Only the worker Floci knows is set up again: the others aren't recorded, so nothing is queued for them.
+            awaitCommands(1);
+            verify(dockerClient, Mockito.times(2)).execCreateCmd("worker-i-running");
+            verify(dockerClient, Mockito.times(1)).execCreateCmd("worker-i-term");
+            verify(dockerClient, never()).execCreateCmd("worker-i-stopped");
+        }
+
+        /**
+         * Creating or deleting the agent changes the running worker nodes as well as the cluster's own node; a worker
+         * whose namespace went (stopped) is left alone.
+         */
+        @Test
+        void theAgentChangingReachesTheRunningWorkerNodes() {
+            Cluster cluster = runningCluster();
+            Instance stays = workerNode("i-stays", "test-cluster", "000000000000", "eu-central-1");
+            Instance stops = workerNode("i-stops", "test-cluster", "000000000000", "eu-central-1");
+            manager.instanceNetworkReady(stays, "10.10.0.2");
+            manager.instanceNetworkReady(stops, "10.10.0.2");
+            awaitCommands(2);
+            manager.instanceNetworkGone(stops);
+            capturedCmds.clear();
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+
+            manager.podIdentityAgentChanged(cluster);
+
+            awaitCommands(1);
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityRemoveCommand(), capturedCmds.get(0));
+            verify(dockerClient, Mockito.times(2)).execCreateCmd("worker-i-stays");
+            verify(dockerClient, Mockito.times(1)).execCreateCmd("worker-i-stops");
+        }
+
         /** A mocked cluster has no node, so there is nothing to change. */
         @Test
         void theAgentOfAClusterWithoutANodeChangesNothing() {
@@ -3040,6 +3805,9 @@ class EksClusterManagerTest {
 
             manager.configurePodIdentityForward(cluster, "cid-1");
             manager.podIdentityAgentChanged(cluster);
+            manager.markRunning(cluster);
+            manager.instanceNetworkReady(workerNode("i-worker1", "test-cluster", "000000000000", "us-east-1"),
+                    "10.10.0.2");
 
             assertTrue(capturedCmds.isEmpty());
         }
@@ -3052,6 +3820,9 @@ class EksClusterManagerTest {
 
             manager.configurePodIdentityForward(cluster, "cid-1");
             manager.podIdentityAgentChanged(cluster);
+            manager.markRunning(cluster);
+            manager.instanceNetworkReady(workerNode("i-worker1", "test-cluster", "000000000000", "us-east-1"),
+                    "10.10.0.2");
 
             assertTrue(capturedCmds.isEmpty());
         }
@@ -3149,6 +3920,9 @@ class EksClusterManagerTest {
             assertTrue(args.contains("--kube-apiserver-arg=service-account-issuer=" + issuer));
             assertTrue(args.contains("--kube-apiserver-arg=service-account-issuer=https://kubernetes.default.svc.cluster.local"));
             assertTrue(args.contains("--kube-apiserver-arg=api-audiences=https://kubernetes.default.svc.cluster.local,sts.amazonaws.com"));
+            // A Secret's service-account token is signed with the key the API server checks it against.
+            assertTrue(args.contains(
+                    "--kube-controller-manager-arg=service-account-private-key-file=/etc/sa-signing-key.pem"));
 
             assertThrows(IllegalArgumentException.class, () -> EksClusterManager.buildIrsaServerArgs(null));
             assertThrows(IllegalArgumentException.class, () -> EksClusterManager.buildIrsaServerArgs("  "));
@@ -3690,8 +4464,13 @@ class EksClusterManagerTest {
             assertEquals("block-group", labels.get("eks.amazonaws.com/nodegroup"));
         }
 
+        /**
+         * A cluster with no node group and no Auto Mode runs user pods on its node by default: the node registers
+         * untainted, and carries no node group labels.
+         */
         @Test
         void clusterWithNoNodegroupsProducesSameArgumentsAsBefore() {
+            when(eks.controlPlaneRunsPodsWithoutNodes()).thenReturn(true);
             Cluster cluster = new Cluster();
             cluster.setName("prod-cluster");
             cluster.setAccountId("123456789012");
@@ -3709,6 +4488,252 @@ class EksClusterManagerTest {
                     + ",topology.kubernetes.io/region=us-west-2"));
             assertFalse(cmd.stream().anyMatch(arg -> arg.startsWith("--kubelet-arg=register-with-taints=")));
             assertFalse(cmd.stream().anyMatch(arg -> arg.contains("eks.amazonaws.com/")));
+        }
+
+        /**
+         * Set not to run user pods without nodes, a cluster with no node group and no Auto Mode registers its node
+         * tainted as a control plane, so they stay {@code Pending}, as on EKS.
+         */
+        @Test
+        void clusterSetToLeavePodsPendingWithoutNodesRegistersItsNodeAsAControlPlane() {
+            when(eks.controlPlaneRunsPodsWithoutNodes()).thenReturn(false);
+            Cluster cluster = new Cluster();
+            cluster.setName("prod-cluster");
+            cluster.setAccountId("123456789012");
+            cluster.setArn("arn:aws:eks:us-west-2:123456789012:cluster/prod-cluster");
+
+            manager.startCluster(cluster);
+
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<String>> cmdCaptor = ArgumentCaptor.forClass(List.class);
+            verify(builder).withCmd(cmdCaptor.capture());
+            assertEquals(List.of("--kubelet-arg=register-with-taints=node-role.kubernetes.io/control-plane:NoSchedule"),
+                    cmdCaptor.getValue().stream().filter(arg -> arg.startsWith("--kubelet-arg=register-with-taints="))
+                            .toList());
+        }
+
+        /**
+         * With Auto Mode compute on, the node stands in for Auto Mode's nodes unless, for every architecture a NodePool
+         * that takes user pods can launch, the cluster version's image runs a kubelet that registers its node:
+         * <ul>
+         *   <li>the built-in pools (general-purpose amd64; system also arm64, but its {@code CriticalAddonsOnly} taint
+         *   keeps user pods off) with a self-registering x86_64 image refuse user pods;</li>
+         *   <li>a pool allowing arm64, or with no architecture requirement, keeps them, as no arm64 image registers
+         *   its node;</li>
+         *   <li>Floci's own catalog, whose images all are registered by Floci, keeps them;</li>
+         *   <li>whatever {@code control-plane-runs-pods-without-nodes} says, which only a cluster with neither node
+         *   groups nor Auto Mode follows: it keeps them by default, and refuses them set to false.</li>
+         * </ul>
+         */
+        @ParameterizedTest
+        @CsvSource({
+                "src/test/resources/eks/auto-mode-x86-kubelet-catalog.yaml, built-in, true, true, true",
+                "src/test/resources/eks/auto-mode-x86-kubelet-catalog.yaml, built-in, true, false, true",
+                "src/test/resources/eks/auto-mode-x86-kubelet-catalog.yaml, amd64 arm64, true, true, false",
+                "src/test/resources/eks/auto-mode-x86-kubelet-catalog.yaml, any, true, true, false",
+                ", built-in, true, false, false",
+                ", built-in, false, true, false",
+                ", built-in, false, false, true"
+        })
+        void anAutoModeClusterRefusesUserPodsOnlyWhenItsPoolsNodesRunThem(String catalog, String pools,
+                                                                          boolean computeOn,
+                                                                          boolean runsPodsWithoutNodes,
+                                                                          boolean refuses) {
+            when(eks.controlPlaneRunsPodsWithoutNodes()).thenReturn(runsPodsWithoutNodes);
+            EksClusterManager autoMode = autoModeManager(catalog);
+            Cluster cluster = autoModeCluster(computeOn);
+
+            assertEquals(refuses, autoMode.controlPlaneRefusesPods(cluster, "built-in".equals(pools)
+                    ? autoMode.builtInPools(cluster) : customPool(pools)));
+        }
+
+        @Test
+        void autoModeWorkerImageOnlyReturnsArchitecturesWithARegisteringKubelet() {
+            Cluster cluster = autoModeCluster(true);
+            EksClusterManager mixed = autoModeManager("src/test/resources/eks/auto-mode-x86-kubelet-catalog.yaml");
+            Ec2ImageCatalog catalog = mixed.imageCatalog();
+
+            assertEquals(Optional.of("ami-eks-worker-x86-64"),
+                    EksClusterManager.autoModeWorkerImage(catalog, cluster.getVersion(), "amd64")
+                            .map(image -> image.imageId));
+            assertTrue(EksClusterManager.autoModeWorkerImage(catalog, cluster.getVersion(), "arm64").isEmpty());
+            assertTrue(EksClusterManager.autoModeWorkerImage(catalog, cluster.getVersion(), "unknown").isEmpty());
+            assertTrue(EksClusterManager.autoModeWorkerImage(autoModeManager(null).imageCatalog(),
+                    cluster.getVersion(), "amd64").isEmpty());
+        }
+
+        /**
+         * Auto Mode's pass moves the taint as the cluster's NodePools change, and writes the node only when its taint
+         * should change: an amd64 pool with a self-registering x86_64 image taints the untainted node, a pool then
+         * allowing arm64 takes the taint off, and a node already as it should be is left alone.
+         */
+        @Test
+        void autoModesPassMovesTheTaintWithTheNodePoolsAndLeavesAMatchingNodeAlone() {
+            EksClusterManager autoMode = Mockito.spy(autoModeManager("src/test/resources/eks/auto-mode-x86-kubelet-catalog.yaml"));
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(autoMode)
+                    .execInContainerForResult(anyString(), any(), anyInt());
+            Cluster cluster = autoModeCluster(true);
+            String name = autoMode.deriveClusterNodePrivateDnsName(cluster);
+            JsonNode untainted = node(name, "");
+            JsonNode tainted = node(name, "{\"key\": \"node-role.kubernetes.io/control-plane\", \"effect\": \"NoSchedule\"}");
+
+            Map<String, Ec2ImageCatalog.CatalogImage> workerImages = autoMode.autoModeWorkerImages(cluster);
+            autoMode.applyControlPlaneTaint(cluster, "container-1", customPool("amd64"), Map.of(name, untainted),
+                    workerImages);
+            autoMode.applyControlPlaneTaint(cluster, "container-1", customPool("amd64"), Map.of(name, tainted),
+                    workerImages);
+            autoMode.applyControlPlaneTaint(cluster, "container-1", customPool("amd64 arm64"), Map.of(name, tainted),
+                    workerImages);
+            autoMode.applyControlPlaneTaint(cluster, "container-1", customPool("amd64 arm64"), Map.of(name, untainted),
+                    workerImages);
+
+            InOrder order = Mockito.inOrder(autoMode);
+            order.verify(autoMode).execInContainerForResult("container-1", new String[]{"kubectl", "taint", "node",
+                    name, "node-role.kubernetes.io/control-plane:NoSchedule", "--overwrite"}, 15);
+            order.verify(autoMode).execInContainerForResult("container-1", new String[]{"kubectl", "taint", "node",
+                    name, "node-role.kubernetes.io/control-plane:NoSchedule-"}, 15);
+            verify(autoMode, times(2)).execInContainerForResult(anyString(), any(), anyInt());
+        }
+
+        /**
+         * A cluster's taint is decided and written by one call at a time: a second call, as a node group change on
+         * another request makes it, waits while the first reads the node, so it decides on the node groups as the
+         * first left them, not in the opposite order.
+         */
+        @Test
+        void taintDecisionsOfOneClusterTakeTurns() throws Exception {
+            EksClusterManager manager = Mockito.spy(autoModeManager(null));
+            Cluster cluster = autoModeCluster(false);
+            CountDownLatch reading = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicInteger calls = new AtomicInteger();
+            doAnswer(invocation -> {
+                if (calls.getAndIncrement() == 0) {
+                    reading.countDown();
+                    release.await();
+                }
+                return new ContainerExec.Result(0L, "", "", false);
+            }).when(manager).execInContainerForResult(anyString(), any(), anyInt());
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            try {
+                Future<?> first = executor.submit(() -> manager.applyControlPlaneTaint(cluster, "container-1"));
+                assertTrue(reading.await(10, TimeUnit.SECONDS));
+                AtomicReference<Thread> waiting = new AtomicReference<>();
+                Future<?> second = executor.submit(() -> {
+                    waiting.set(Thread.currentThread());
+                    manager.applyControlPlaneTaint(cluster, "container-1");
+                });
+
+                ThreadStates.awaitBlockedOrDone(waiting, second);
+
+                assertEquals(Thread.State.BLOCKED, waiting.get().getState());
+                release.countDown();
+                first.get(10, TimeUnit.SECONDS);
+                second.get(10, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+            }
+        }
+
+        /** Outside Auto Mode's pass, an Auto Mode cluster's taint is left to that pass, which reads the NodePools. */
+        @Test
+        void anAutoModeClustersTaintIsLeftToAutoModesPass() {
+            EksClusterManager autoMode = Mockito.spy(autoModeManager("src/test/resources/eks/auto-mode-x86-kubelet-catalog.yaml"));
+
+            autoMode.applyControlPlaneTaint(autoModeCluster(true), "container-1");
+
+            verify(autoMode, never()).execInContainerForResult(anyString(), any(), anyInt());
+        }
+
+        private EksClusterManager autoModeManager(String catalog) {
+            EmulatorConfig.Ec2ServiceConfig ec2 = Mockito.mock(EmulatorConfig.Ec2ServiceConfig.class);
+            when(config.services().ec2()).thenReturn(ec2);
+            when(ec2.imageCatalogPath()).thenReturn(Optional.ofNullable(catalog));
+            return new EksClusterManager(Mockito.mock(ContainerBuilder.class), lifecycleManager,
+                    Mockito.mock(ContainerDetector.class), Mockito.mock(PortAllocator.class),
+                    Mockito.mock(DockerHostResolver.class), Mockito.mock(EcrRegistryManager.class), config,
+                    regionResolver, null, oidcService, null, null, nodeGroupStorage, 0, new Ec2ImageCatalog(config),
+                    EksTestEndpoints.dockerHostEndpoint());
+        }
+
+        private Cluster autoModeCluster(boolean computeOn) {
+            Cluster cluster = new Cluster();
+            cluster.setName("auto-cluster");
+            cluster.setVersion("1.33");
+            cluster.setArn("arn:aws:eks:us-west-2:123456789012:cluster/auto-cluster");
+            cluster.setComputeConfig(new ComputeConfig(computeOn, List.of("general-purpose", "system"),
+                    "arn:aws:iam::123456789012:role/node"));
+            return cluster;
+        }
+
+        /** One untainted NodePool allowing {@code architectures} (space-separated), or any with {@code any}. */
+        private List<EksAutoModeNodes.NodePool> customPool(String architectures) {
+            String requirements = "any".equals(architectures) ? "[]"
+                    : "[{\"key\": \"kubernetes.io/arch\", \"operator\": \"In\", \"values\": [\""
+                            + String.join("\", \"", architectures.split(" ")) + "\"]}]";
+            try {
+                return EksAutoModeNodes.nodePools(JacksonConfig.jsonMapper().readTree("{\"items\": [{\"metadata\": "
+                        + "{\"name\": \"custom\"}, \"spec\": {\"template\": {\"spec\": {\"requirements\": "
+                        + requirements + "}}}}]}"));
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        private JsonNode node(String name, String taint) {
+            try {
+                return JacksonConfig.jsonMapper().readTree("{\"metadata\": {\"name\": \"" + name + "\"}, \"spec\": "
+                        + "{\"taints\": [" + taint + "]}}");
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        /**
+         * The running node of a cluster without Auto Mode carries the control plane taint exactly while it has no node
+         * group and is set not to run pods without nodes: added then, taken off once a node group stands for its nodes
+         * or by default, and left as it is when it already matches.
+         */
+        @ParameterizedTest
+        @CsvSource({
+                "false, '', false, node-role.kubernetes.io/control-plane:NoSchedule",
+                "false, 'node-role.kubernetes.io/control-plane:NoSchedule', true, node-role.kubernetes.io/control-plane:NoSchedule-",
+                "true, 'node-role.kubernetes.io/control-plane:NoSchedule', false, node-role.kubernetes.io/control-plane:NoSchedule-",
+                "false, 'node-role.kubernetes.io/control-plane:NoSchedule', false, ",
+                "false, '', true, "
+        })
+        void theRunningNodeIsTaintedWhileTheClusterHasNoNodegroup(boolean runsPodsWithoutNodes, String taints,
+                                                                   boolean withNodegroup, String expected) {
+            when(eks.controlPlaneRunsPodsWithoutNodes()).thenReturn(runsPodsWithoutNodes);
+            Cluster cluster = new Cluster();
+            cluster.setName("prod-cluster");
+            cluster.setAccountId("123456789012");
+            cluster.setArn("arn:aws:eks:us-west-2:123456789012:cluster/prod-cluster");
+            if (withNodegroup) {
+                Nodegroup nodegroup = new Nodegroup();
+                nodegroup.setNodegroupName("workers");
+                nodeGroupStorage.put("us-west-2::prod-cluster/workers", nodegroup);
+            }
+            EksClusterManager spyManager = Mockito.spy(manager);
+            doReturn(new ContainerExec.Result(0L, taints.isEmpty() ? "" : taints + "\n", "", false)).when(spyManager)
+                    .execInContainerForResult(anyString(), any(), anyInt());
+            String node = spyManager.deriveClusterNodePrivateDnsName(cluster);
+
+            spyManager.applyControlPlaneTaint(cluster, "container-1");
+
+            verify(spyManager).execInContainerForResult("container-1", new String[]{"kubectl", "get", "node", node,
+                    "-o", "jsonpath={range .spec.taints[*]}{.key}:{.effect}{\"\\n\"}{end}"}, 15);
+            if (expected == null) {
+                verify(spyManager, times(1)).execInContainerForResult(anyString(), any(), anyInt());
+            } else {
+                // Adding overwrites a taint with that key already there; removing has nothing to overwrite.
+                String[] command = expected.endsWith("-")
+                        ? new String[]{"kubectl", "taint", "node", node, expected}
+                        : new String[]{"kubectl", "taint", "node", node, expected, "--overwrite"};
+                verify(spyManager).execInContainerForResult("container-1", command, 15);
+                verify(spyManager, times(2)).execInContainerForResult(anyString(), any(), anyInt());
+            }
         }
 
         @Test
@@ -4048,7 +5073,7 @@ class EksClusterManagerTest {
             eks = Mockito.mock(EmulatorConfig.EksServiceConfig.class);
             when(config.services()).thenReturn(services);
             when(services.eks()).thenReturn(eks);
-            when(eks.defaultImage()).thenReturn("rancher/k3s:latest");
+            when(eks.defaultImage()).thenReturn("rancher/k3s:v1.36.0-k3s1");
             when(eks.imageTemplate()).thenReturn(Optional.empty());
             when(eks.apiServerBasePort()).thenReturn(6500);
             when(eks.apiServerMaxPort()).thenReturn(6599);
@@ -4263,6 +5288,9 @@ class EksClusterManagerTest {
 
             cluster.setVersion("1.36");
             assertEquals("rancher/k3s:v1.36.0-k3s1", manager.resolveClusterImage(cluster));
+
+            cluster.setVersion("1.37");
+            assertEquals("rancher/k3s:v1.37.0-k3s1", manager.resolveClusterImage(cluster));
         }
 
         @Test
@@ -4270,9 +5298,9 @@ class EksClusterManagerTest {
             Cluster cluster = new Cluster();
             cluster.setName("future-cluster");
             cluster.setExplicitVersion(true);
-            cluster.setVersion("1.37");
+            cluster.setVersion("1.38");
 
-            assertEquals("rancher/k3s:v1.37.0-k3s1", manager.resolveClusterImage(cluster));
+            assertEquals("rancher/k3s:v1.38.0-k3s1", manager.resolveClusterImage(cluster));
         }
 
         @Test
@@ -4280,19 +5308,29 @@ class EksClusterManagerTest {
             Cluster cluster = new Cluster();
             cluster.setName("test-cluster");
             cluster.setVersion(null);
-            assertEquals("rancher/k3s:latest", manager.resolveClusterImage(cluster));
+            assertEquals("rancher/k3s:v1.36.0-k3s1", manager.resolveClusterImage(cluster));
 
             cluster.setVersion("1.29");
             cluster.setExplicitVersion(false);
-            assertEquals("rancher/k3s:latest", manager.resolveClusterImage(cluster));
+            assertEquals("rancher/k3s:v1.36.0-k3s1", manager.resolveClusterImage(cluster));
 
             cluster.setExplicitVersion(true);
             assertEquals("rancher/k3s:v1.29.14-k3s1", manager.resolveClusterImage(cluster));
         }
 
         @Test
+        void resolveClusterImageFallsBackToThePinnedK3sImageWhenNoDefaultIsConfigured() {
+            when(eks.defaultImage()).thenReturn(" ");
+            Cluster cluster = new Cluster();
+            cluster.setName("test-cluster");
+
+            assertEquals(EksClusterManager.DEFAULT_K3S_IMAGE, manager.resolveClusterImage(cluster));
+            assertTrue(EksClusterManager.SUPPORTED_K8S_VERSIONS.containsValue(EksClusterManager.DEFAULT_K3S_IMAGE));
+        }
+
+        @Test
         void resolveClusterImagePreservesExplicitVersionAcrossSerializationRoundTrip() throws Exception {
-            ObjectMapper mapper = new ObjectMapper();
+            ObjectMapper mapper = JacksonConfig.jsonMapper();
 
             // Cluster with explicit version 1.29 (matching default version string)
             Cluster explicit129 = new Cluster();
@@ -4318,7 +5356,7 @@ class EksClusterManagerTest {
 
             Cluster reloadedUnversioned = mapper.readValue(jsonUnversioned, Cluster.class);
             assertFalse(reloadedUnversioned.isExplicitVersion());
-            assertEquals("rancher/k3s:latest", manager.resolveClusterImage(reloadedUnversioned));
+            assertEquals("rancher/k3s:v1.36.0-k3s1", manager.resolveClusterImage(reloadedUnversioned));
         }
 
         @Test
@@ -4519,13 +5557,13 @@ class EksClusterManagerTest {
             Cluster cluster = cluster();
             cluster.setComputeConfig(new ComputeConfig(true, List.of(), "arn:aws:iam::000000000000:role/" + role));
 
-            List<JsonNode> objects = new ObjectMapper(new YAMLFactory()).readerFor(JsonNode.class)
+            List<JsonNode> objects = JacksonConfig.yamlMapper().readerFor(JsonNode.class)
                     .<JsonNode>readValues(manager.computeManifest(cluster)).readAll();
 
-            JsonNode spec = objects.stream().filter(o -> "NodeClass".equals(o.path("kind").asText())).findFirst()
+            JsonNode spec = objects.stream().filter(o -> "NodeClass".equals(o.path("kind").asString())).findFirst()
                     .orElseThrow().path("spec");
-            assertTrue(spec.path("role").isTextual());
-            assertEquals(role, spec.path("role").asText());
+            assertTrue(spec.path("role").isString());
+            assertEquals(role, spec.path("role").asString());
         }
 
         /** The running node gets the Auto Mode label while compute is on and loses it once it is off. */
@@ -5469,12 +6507,13 @@ class EksClusterManagerTest {
 
         private EksClusterManager manager;
         private final Cluster cluster = new Cluster();
+        private final ContainerLifecycleManager lifecycle = Mockito.mock(ContainerLifecycleManager.class);
 
         @BeforeEach
         void setUp() {
             EmulatorConfig config = Mockito.mock(EmulatorConfig.class, Mockito.RETURNS_DEEP_STUBS);
             manager = Mockito.spy(new EksClusterManager(Mockito.mock(ContainerBuilder.class),
-                    Mockito.mock(ContainerLifecycleManager.class), Mockito.mock(ContainerDetector.class),
+                    lifecycle, Mockito.mock(ContainerDetector.class),
                     Mockito.mock(PortAllocator.class), Mockito.mock(DockerHostResolver.class),
                     Mockito.mock(EcrRegistryManager.class), config, new RegionResolver("us-east-1", "000000000000"),
                     Mockito.mock(Ec2MetadataServer.class), Mockito.mock(EksOidcService.class),
@@ -5486,38 +6525,25 @@ class EksClusterManagerTest {
         }
 
         @Test
-        void theServiceAccountIsReadAsKubectlPrintsIt() {
-            doReturn(new ContainerExec.Result(0L, "{\"kind\":\"ServiceAccount\"}", "a warning", false)).when(manager)
+        void theServiceAccountsAreReadAsKubectlPrintsThem() {
+            doReturn(new ContainerExec.Result(0L, "{\"kind\":\"List\"}", "a warning", false)).when(manager)
                     .execInContainerSeparatingStderr(anyString(), any(), anyInt());
 
-            assertEquals(EksClusterManager.ServiceAccountRead.found("{\"kind\":\"ServiceAccount\"}"),
-                    manager.serviceAccount(cluster, "payments", "checkout", 2));
+            assertEquals(EksClusterManager.ServiceAccountRead.found("{\"kind\":\"List\"}"),
+                    manager.serviceAccounts(cluster, 30));
             verify(manager).execInContainerSeparatingStderr("server-1", new String[]{"kubectl",
-                    "--request-timeout=2s", "get", "serviceaccount", "checkout", "--namespace", "payments",
-                    "--output", "json"}, 2);
+                    "--request-timeout=30s", "get", "serviceaccounts", "--all-namespaces", "--output", "json"}, 30);
         }
 
-        @Test
-        void aServiceAccountThatDoesNotExistIsAbsent() {
-            doReturn(new ContainerExec.Result(1L, "",
-                    "Error from server (NotFound): serviceaccounts \"checkout\" not found", false)).when(manager)
-                    .execInContainerSeparatingStderr(anyString(), any(), anyInt());
-
-            assertEquals(EksClusterManager.ServiceAccountRead.absent(),
-                    manager.serviceAccount(cluster, "payments", "checkout", 2));
-        }
-
-        /** A failed read says nothing about the service account, so it is not taken for an absent one. */
+        /** A failed read says nothing about the service accounts, so it is not taken for a cluster with none. */
         @Test
         void aReadThatFailsOrTimesOutFails() {
             doReturn(new ContainerExec.Result(1L, "", "Unable to connect to the server", false),
                     new ContainerExec.Result(-1L, "{", "", true)).when(manager)
                     .execInContainerSeparatingStderr(anyString(), any(), anyInt());
 
-            assertEquals(EksClusterManager.ServiceAccountRead.failed(),
-                    manager.serviceAccount(cluster, "payments", "checkout", 2));
-            assertEquals(EksClusterManager.ServiceAccountRead.failed(),
-                    manager.serviceAccount(cluster, "payments", "checkout", 2));
+            assertEquals(EksClusterManager.ServiceAccountRead.failed(), manager.serviceAccounts(cluster, 30));
+            assertEquals(EksClusterManager.ServiceAccountRead.failed(), manager.serviceAccounts(cluster, 30));
         }
 
         @Test
@@ -5525,17 +6551,37 @@ class EksClusterManagerTest {
             doThrow(new IllegalStateException("container gone")).when(manager)
                     .execInContainerSeparatingStderr(anyString(), any(), anyInt());
 
-            assertEquals(EksClusterManager.ServiceAccountRead.failed(),
-                    manager.serviceAccount(cluster, "payments", "checkout", 2));
+            assertEquals(EksClusterManager.ServiceAccountRead.failed(), manager.serviceAccounts(cluster, 30));
         }
 
         @Test
         void aClusterWithNoContainerIsNotAsked() {
             cluster.setContainerId(null);
 
-            assertEquals(EksClusterManager.ServiceAccountRead.absent(),
-                    manager.serviceAccount(cluster, "payments", "checkout", 2));
+            assertEquals(EksClusterManager.ServiceAccountRead.absent(), manager.serviceAccounts(cluster, 30));
             verify(manager, never()).execInContainerSeparatingStderr(any(), any(), anyInt());
+        }
+
+        /** A stopped node is not asked, so the read made every few seconds logs no warning for it. */
+        @Test
+        void aClusterWhoseContainerIsStoppedIsNotAskedAndKeepsWhatWasRead() {
+            when(lifecycle.probeContainer("server-1")).thenReturn(ContainerLiveness.NOT_RUNNING);
+
+            assertEquals(EksClusterManager.ServiceAccountRead.failed(), manager.serviceAccounts(cluster, 30));
+            verify(manager, never()).execInContainerSeparatingStderr(any(), any(), anyInt());
+        }
+
+        @Test
+        void aRunningContainerOrOneWhoseStateCannotBeReadIsAsked() {
+            when(lifecycle.probeContainer("server-1")).thenReturn(ContainerLiveness.RUNNING, ContainerLiveness.UNKNOWN);
+            doReturn(new ContainerExec.Result(0L, "{\"kind\":\"List\"}", "", false)).when(manager)
+                    .execInContainerSeparatingStderr(anyString(), any(), anyInt());
+
+            assertEquals(EksClusterManager.ServiceAccountRead.found("{\"kind\":\"List\"}"),
+                    manager.serviceAccounts(cluster, 30));
+            assertEquals(EksClusterManager.ServiceAccountRead.found("{\"kind\":\"List\"}"),
+                    manager.serviceAccounts(cluster, 30));
+            verify(manager, times(2)).execInContainerSeparatingStderr(anyString(), any(), anyInt());
         }
     }
 
@@ -5568,6 +6614,17 @@ class EksClusterManagerTest {
             c.setName(name);
             c.setContainerId(containerId);
             return c;
+        }
+
+        /** The API server's VPC address is the node's address in its subnet, on the API server's port. */
+        @Test
+        void theApiServersVpcEndpointIsTheNodesSubnetAddress() {
+            Cluster cluster = new Cluster();
+            assertEquals(Optional.empty(), manager.vpcApiServerEndpoint(cluster));
+            cluster.setNodePrivateIp(" ");
+            assertEquals(Optional.empty(), manager.vpcApiServerEndpoint(cluster));
+            cluster.setNodePrivateIp("10.0.1.10");
+            assertEquals(Optional.of("https://10.0.1.10:6443"), manager.vpcApiServerEndpoint(cluster));
         }
 
         @Test
@@ -5646,12 +6703,94 @@ class EksClusterManagerTest {
             assertEquals(2, manager.getJoinedInstances(cluster).size());
             assertEquals(4, commands.getAllValues().size());
             for (int offset : List.of(0, 2)) {
-                assertTrue(commands.getAllValues().get(offset)[2].contains("kubectl apply -f -"));
+                assertTrue(commands.getAllValues().get(offset)[2].contains("kubectl create -f -"));
                 String[] patch = commands.getAllValues().get(offset + 1);
                 assertEquals("--subresource=status", patch[4]);
                 assertTrue(patch[7].contains("KubeletReady"));
                 assertTrue(patch[7].contains("\"memory\":\"4096Mi\""));
+                assertTrue(patch[7].contains("\"allocatable\":{\"cpu\":\"2\",\"memory\":\"4096Mi\",\"pods\":\"110\"}"));
             }
+        }
+
+        @Test
+        void aFailedUpdateOfAnExistingNodeLeavesItForTheNextJoinAttempt() {
+            Cluster cluster = clusterNamed("retry-cluster", "retry-container");
+            Instance inst = createInstance("i-retry", "us-east-1a", "t3.medium", "x86_64", "10.0.1.85");
+            List<String[]> commands = new ArrayList<>();
+            AtomicInteger statusPatches = new AtomicInteger();
+            doAnswer(inv -> {
+                String[] command = inv.getArgument(1);
+                commands.add(command);
+                if (command.length > 2 && command[2].contains("kubectl create -f -")) {
+                    return new ContainerExec.Result(1L, "", "Error from server (AlreadyExists): nodes \""
+                            + manager.deriveInstanceNodeName(inst, "us-east-1") + "\" already exists", false);
+                }
+                if (command.length > 4 && "--subresource=status".equals(command[4])
+                        && statusPatches.getAndIncrement() == 0) {
+                    return new ContainerExec.Result(1L, "", "status write failed", false);
+                }
+                return new ContainerExec.Result(0L, "", "", false);
+            }).when(manager).execInContainerForResult(eq("retry-container"), any(), anyInt());
+
+            assertThrows(IllegalStateException.class, () -> manager.joinInstance(cluster, inst));
+            assertFalse(manager.isInstanceJoined(cluster, inst.getInstanceId()));
+            assertTrue(commands.stream().noneMatch(command -> command.length > 1 && "delete".equals(command[1])));
+
+            manager.joinInstance(cluster, inst);
+            assertTrue(manager.isInstanceJoined(cluster, inst.getInstanceId()));
+        }
+
+        @Test
+        void aFailedStatusWriteRemovesOnlyTheNodeCreatedByThatJoin() {
+            Cluster cluster = clusterNamed("new-cluster", "new-container");
+            Instance inst = createInstance("i-new", "us-east-1a", "t3.medium", "x86_64", "10.0.1.86");
+            List<String[]> commands = new ArrayList<>();
+            doAnswer(inv -> {
+                String[] command = inv.getArgument(1);
+                commands.add(command);
+                if (command.length > 4 && "--subresource=status".equals(command[4])) {
+                    return new ContainerExec.Result(1L, "", "status write failed", false);
+                }
+                return new ContainerExec.Result(0L, "", "", false);
+            }).when(manager).execInContainerForResult(eq("new-container"), any(), anyInt());
+
+            assertThrows(IllegalStateException.class, () -> manager.joinInstance(cluster, inst));
+
+            assertFalse(manager.isInstanceJoined(cluster, inst.getInstanceId()));
+            assertTrue(commands.stream().anyMatch(command -> command.length > 1 && "delete".equals(command[1])
+                    && manager.deriveInstanceNodeName(inst, "us-east-1").equals(command[3])));
+        }
+
+        @Test
+        void replayPreservesOperatorTaintsOnAnExistingAutoModeNode() {
+            Cluster cluster = clusterNamed("auto-cluster", "live-container");
+            Instance inst = createInstance("i-0auto1234567890ad", "us-east-1a", "t3.medium", "x86_64", "10.0.1.83");
+            inst.setTags(List.of(new Tag(EksAutoModeCompute.MANAGED_LAUNCH_TAG, EksAutoModeCompute.MANAGED_LAUNCH)));
+            inst.setUserData("apiVersion: node.eks.aws/v1alpha1\nkind: NodeConfig\nspec:\n  kubelet:\n    flags:\n"
+                    + "    - --register-with-taints=CriticalAddonsOnly:NoSchedule\n");
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(manager)
+                    .execInContainerForResult(eq("live-container"), any(), anyInt());
+            manager.joinInstance(cluster, inst);
+
+            List<String[]> commands = new ArrayList<>();
+            doAnswer(inv -> {
+                String[] command = inv.getArgument(1);
+                commands.add(command);
+                if (command.length > 2 && command[2].contains("kubectl create -f -")) {
+                    return new ContainerExec.Result(1L, "", "Error from server (AlreadyExists): nodes \""
+                            + inst.getInstanceId() + "\" already exists", false);
+                }
+                return new ContainerExec.Result(0L, "", "", false);
+            }).when(manager).execInContainerForResult(eq("recreated-container"), any(), anyInt());
+
+            manager.registerAllJoinedNodes(cluster, "recreated-container");
+
+            assertTrue(manager.isInstanceJoined(cluster, inst.getInstanceId()));
+            assertTrue(commands.stream().noneMatch(command -> String.join(" ", command).contains("kubectl apply -f -")));
+            assertTrue(commands.stream().anyMatch(command -> command.length > 6 && "patch".equals(command[1])
+                    && "--type=merge".equals(command[4]) && !command[6].contains("\"taints\"")));
+            assertTrue(commands.stream().anyMatch(command -> command.length > 3 && "taint".equals(command[1])
+                    && String.join(" ", command).contains("io.floci.eks/no-kubelet:NoSchedule")));
         }
 
         @Test
@@ -5703,8 +6842,12 @@ class EksClusterManagerTest {
             String applyScript = commands.getAllValues().getFirst()[2];
             assertTrue(applyScript.contains("\"name\":\"i-0auto1234567890ab\""), applyScript);
             assertTrue(applyScript.contains("\"kubernetes.io/hostname\":\"i-0auto1234567890ab\""), applyScript);
+            assertTrue(applyScript.contains("\"unschedulable\":true"), applyScript);
+            assertTrue(applyScript.contains("\"key\":\"io.floci.eks/no-kubelet\""), applyScript);
+            assertTrue(applyScript.contains("\"effect\":\"NoSchedule\""), applyScript);
             String[] patch = commands.getAllValues().get(1);
             assertEquals("i-0auto1234567890ab", patch[3]);
+            assertTrue(patch[7].contains("\"allocatable\":{\"cpu\":\"2\",\"memory\":\"4096Mi\",\"pods\":\"0\"}"), patch[7]);
             assertTrue(patch[7].contains("{\"type\":\"InternalIP\",\"address\":\"10.0.1.80\"},"
                     + "{\"type\":\"InternalDNS\",\"address\":\"ip-10-0-1-80.ec2.internal\"},"
                     + "{\"type\":\"Hostname\",\"address\":\"ip-10-0-1-80.ec2.internal\"}"), patch[7]);
@@ -5713,6 +6856,27 @@ class EksClusterManagerTest {
             // Registration leaves any node under the private DNS name alone: Auto Mode's sweep removes this
             // instance's, by its provider ID.
             assertEquals(2, commands.getAllValues().size());
+        }
+
+        /**
+         * An Auto Mode instance whose image's own kubelet registers the node is named by its instance ID too, as its
+         * NodeConfig tells nodeadm and as the node is authenticated; another instance's kubelet keeps its private DNS
+         * name.
+         */
+        @Test
+        void anAutoModeKubeletImagesNodeIsNamedByItsInstanceId() {
+            Instance auto = createInstance("i-0auto1234567890ac", "us-east-1a", "t3.medium", "x86_64", "10.0.1.81");
+            auto.setPrivateDnsName("ip-10-0-1-81.ec2.internal");
+            auto.setImageId("ami-kubelet-worker");
+            auto.setTags(List.of(new Tag(EksAutoModeCompute.MANAGED_LAUNCH_TAG, EksAutoModeCompute.MANAGED_LAUNCH)));
+            Instance worker = createInstance("i-0work1234567890ac", "us-east-1a", "t3.medium", "x86_64", "10.0.1.82");
+            worker.setPrivateDnsName("ip-10-0-1-82.ec2.internal");
+            worker.setImageId("ami-kubelet-worker");
+
+            assertTrue(manager.kubeletRegistersNode(auto));
+            assertEquals("i-0auto1234567890ac", manager.deriveInstanceNodeName(auto, "us-east-1"));
+            assertEquals("ip-10-0-1-81.ec2.internal", manager.deriveInstanceDnsName(auto, "us-east-1"));
+            assertEquals("ip-10-0-1-82.ec2.internal", manager.deriveInstanceNodeName(worker, "us-east-1"));
         }
 
         /** As a kubelet does: the node registers with the labels and taints its NodeConfig's kubelet flags name. */
@@ -5841,6 +7005,94 @@ class EksClusterManagerTest {
             assertEquals(20, cluster.getJoinedInstanceIds().size());
         }
 
+        /**
+         * The nodes Floci registered are kept Ready as a kubelet keeps its node: a running instance's node has its
+         * Lease renewed, owned by the node, and one the node lifecycle controller marked Unknown posts Ready again. A
+         * stopped instance's node, a kubelet image's, and a node not there are left alone.
+         */
+        @Test
+        void registeredNodesAreRenewedAsAKubeletRenewsThem() throws Exception {
+            Cluster cluster = clusterNamed("renew-cluster", "renew-container");
+            Instance ready = createInstance("i-ready", "us-east-1a", "t3.medium", "x86_64", "10.0.1.60");
+            Instance unknown = createInstance("i-unknown", "us-east-1a", "t3.medium", "x86_64", "10.0.1.61");
+            Instance stopped = createInstance("i-stopped", "us-east-1a", "t3.medium", "x86_64", "10.0.1.62");
+            Instance kubelet = createInstance("i-kubelet", "us-east-1a", "t3.medium", "x86_64", "10.0.1.63");
+            Instance absent = createInstance("i-absent", "us-east-1a", "t3.medium", "x86_64", "10.0.1.64");
+            kubelet.setImageId("ami-kubelet-worker");
+            for (Instance instance : List.of(ready, unknown, stopped, kubelet, absent)) {
+                instance.setState(instance == stopped ? InstanceState.stopped() : InstanceState.running());
+            }
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(manager)
+                    .execInContainerForResult(anyString(), any(), anyInt());
+            for (Instance instance : List.of(ready, unknown, stopped, kubelet, absent)) {
+                manager.joinInstance(cluster, instance);
+            }
+            String readyNode = manager.deriveInstanceNodeName(ready, "us-east-1");
+            String unknownNode = manager.deriveInstanceNodeName(unknown, "us-east-1");
+            String nodes = "{\"items\":["
+                    + node(readyNode, "uid-ready", "True") + "," + node(unknownNode, "uid-unknown", "Unknown") + ","
+                    + node(manager.deriveInstanceNodeName(stopped, "us-east-1"), "uid-stopped", "True") + ","
+                    + node(manager.deriveInstanceNodeName(kubelet, "us-east-1"), "uid-kubelet", "True") + "]}";
+            ArgumentCaptor<String[]> commands = ArgumentCaptor.forClass(String[].class);
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(manager)
+                    .execInContainerForResult(anyString(), commands.capture(), anyInt());
+            doReturn(new ContainerExec.Result(0L, nodes, "", false)).when(manager).execInContainerForResult(
+                    "renew-container", new String[]{"kubectl", "get", "nodes", "-o", "json"}, 15);
+
+            manager.renewRegisteredNodes(cluster);
+
+            List<String[]> sent = commands.getAllValues();
+            assertEquals(2, sent.size());
+            String apply = sent.get(0)[2];
+            JsonNode leases = JacksonConfig.jsonMapper().readTree(apply.substring(apply.indexOf('\'') + 1,
+                    apply.lastIndexOf("' | kubectl apply -f -")));
+            assertEquals("List", leases.path("kind").asString());
+            assertEquals(2, leases.path("items").size());
+            for (int i = 0; i < 2; i++) {
+                JsonNode lease = leases.path("items").get(i);
+                String name = i == 0 ? readyNode : unknownNode;
+                assertEquals("Lease", lease.path("kind").asString());
+                assertEquals(name, lease.path("metadata").path("name").asString());
+                assertEquals("kube-node-lease", lease.path("metadata").path("namespace").asString());
+                JsonNode owner = lease.path("metadata").path("ownerReferences").get(0);
+                assertEquals("Node " + name + " " + (i == 0 ? "uid-ready" : "uid-unknown"),
+                        owner.path("kind").asString() + " " + owner.path("name").asString() + " " + owner.path("uid").asString());
+                assertEquals(name, lease.path("spec").path("holderIdentity").asString());
+                assertEquals(40, lease.path("spec").path("leaseDurationSeconds").asInt());
+                assertTrue(lease.path("spec").path("renewTime").asString().matches("\\d{4}-\\d{2}-\\d{2}T[0-9:]{8}\\.\\d{6}Z"));
+            }
+            String[] patch = sent.get(1);
+            assertArrayEquals(new String[]{"kubectl", "patch", "node", unknownNode, "--subresource=status",
+                    "--type=strategic", "-p"}, Arrays.copyOf(patch, 7));
+            JsonNode condition = JacksonConfig.jsonMapper().readTree(patch[7]).path("status").path("conditions").get(0);
+            assertEquals("Ready True KubeletReady", condition.path("type").asString() + " "
+                    + condition.path("status").asString() + " " + condition.path("reason").asString());
+            assertTrue(condition.path("lastHeartbeatTime").isString());
+        }
+
+        /** A cluster whose node's API hasn't answered yet, or with no joined instance to renew, isn't asked. */
+        @Test
+        void nothingIsRenewedWithoutARunningRegisteredNode() {
+            Cluster cluster = clusterNamed("idle-cluster", "idle-container");
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(manager)
+                    .execInContainerForResult(anyString(), any(), anyInt());
+            Instance stopped = createInstance("i-stopped", "us-east-1a", "t3.medium", "x86_64", "10.0.1.65");
+            stopped.setState(InstanceState.stopped());
+            manager.joinInstance(cluster, stopped);
+            Mockito.clearInvocations(manager);
+
+            manager.renewRegisteredNodes(cluster);
+            manager.renewRegisteredNodes(clusterNamed("empty-cluster", "empty-container"));
+
+            verify(manager, never()).execInContainerForResult(anyString(), any(), anyInt());
+        }
+
+        private static String node(String name, String uid, String ready) {
+            return "{\"metadata\":{\"name\":\"" + name + "\",\"uid\":\"" + uid + "\"},\"status\":{\"conditions\":["
+                    + "{\"type\":\"MemoryPressure\",\"status\":\"False\"},{\"type\":\"Ready\",\"status\":\""
+                    + ready + "\"}]}}";
+        }
+
         private Instance createInstance(String id, String zone, String type, String arch, String ip) {
             Instance inst = new Instance();
             inst.setInstanceId(id);
@@ -5858,6 +7110,8 @@ class EksClusterManagerTest {
 
         /** Numbers the clusters {@link #survivorReplaced} restores, so each has its own name. */
         private int survivors;
+        /** The id of a private cluster's OIDC issuer, which names its private endpoint. */
+        private static final String PRIVATE_ID = "0123456789ABCDEF0123456789ABCDEF";
 
         private EmulatorConfig config;
         private ContainerLifecycleManager lifecycleManager;
@@ -6041,6 +7295,417 @@ class EksClusterManagerTest {
             order.verify(ec2Service).releaseVpcPrivateIp("000000000000", "us-east-1", "subnet-1", "10.0.1.25");
         }
 
+        /**
+         * A node in its VPC has a certificate for its private endpoint's host name, which Floci's DNS answers with the
+         * node's address while the cluster's private access is on, for any client.
+         */
+        @Test
+        void aNodeInItsVpcAnswersItsPrivateEndpointsHostName() {
+            String host = PRIVATE_ID + ".gr7.us-east-1.eks.amazonaws.com";
+
+            startPrivateNode("private-api");
+
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<String>> cmd = ArgumentCaptor.forClass(List.class);
+            verify(builder).withCmd(cmd.capture());
+            assertTrue(cmd.getValue().contains("--tls-san=" + host), cmd.getValue().toString());
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<Map<String, String>> labels = ArgumentCaptor.forClass(Map.class);
+            verify(builder).withLabels(labels.capture());
+            assertEquals(host, labels.getValue().get("io.floci.eks.private-endpoint-host"));
+
+            assertEquals(Optional.of(List.of("10.0.1.25")),
+                    manager.resolveAuthoritative(host.toLowerCase(Locale.ROOT) + ".", 1).map(DnsAnswer::addresses));
+            assertEquals(Optional.of(List.of()), manager.resolveAuthoritative(host, 28).map(DnsAnswer::addresses));
+            assertEquals(Optional.empty(), manager.resolveAuthoritative("other.gr7.us-east-1.eks.amazonaws.com", 1));
+            // UpdateClusterConfig saves another copy of the cluster: its name stops resolving, and resolves again.
+            Cluster updated = privateCluster("private-api");
+            updated.getResourcesVpcConfig().setEndpointPrivateAccess(false);
+            updated.getResourcesVpcConfig().setEndpointPublicAccess(true);
+            manager.endpointAccessChanged(updated);
+            assertEquals(Optional.empty(), manager.resolveAuthoritative(host, 1));
+            updated.getResourcesVpcConfig().setEndpointPrivateAccess(true);
+            manager.endpointAccessChanged(updated);
+            assertEquals(Optional.of(List.of("10.0.1.25")), manager.resolveAuthoritative(host, 1).map(DnsAnswer::addresses));
+        }
+
+        /**
+         * With {@code report-endpoint-name} on, every caller is given the endpoint's name while Floci's port 443 serves
+         * the cluster's public endpoint; with the setting off, public access off, or port 443 not routing server names,
+         * no name is given and each caller keeps the endpoint it is given today.
+         */
+        @Test
+        void everyCallerIsGivenTheEndpointNameWhilePort443ServesThePublicEndpointAndTheSettingIsOn() {
+            String endpoint = "https://" + PRIVATE_ID + ".gr7.us-east-1.eks.amazonaws.com";
+            TlsProxyServer proxy = Mockito.mock(TlsProxyServer.class);
+            when(proxy.routesServerNamesOn443()).thenReturn(true);
+            manager.setTlsProxyServer(proxy);
+            when(config.services().eks().embeddedDns()).thenReturn(true);
+            when(containerBuilder.embeddedDnsServerIpReachableOn(Optional.empty())).thenReturn(Optional.of("172.18.0.2"));
+            Cluster cluster = startPrivateNode("named-api");
+            cluster.getResourcesVpcConfig().setEndpointPublicAccess(true);
+
+            assertEquals(Optional.empty(), manager.endpointNameForEveryCaller(cluster), "the setting is off");
+            when(config.services().eks().reportEndpointName()).thenReturn(true);
+            assertEquals(Optional.of(endpoint), manager.endpointNameForEveryCaller(cluster));
+
+            when(containerBuilder.embeddedDnsServerIpReachableOn(Optional.empty())).thenReturn(Optional.empty());
+            assertEquals(Optional.empty(), manager.endpointNameForEveryCaller(cluster), "the nodes can't resolve it");
+            when(containerBuilder.embeddedDnsServerIpReachableOn(Optional.empty())).thenReturn(Optional.of("172.18.0.2"));
+
+            cluster.getResourcesVpcConfig().setEndpointPublicAccess(false);
+            assertEquals(Optional.empty(), manager.endpointNameForEveryCaller(cluster), "public access is off");
+            cluster.getResourcesVpcConfig().setEndpointPublicAccess(true);
+            when(proxy.routesServerNamesOn443()).thenReturn(false);
+            assertEquals(Optional.empty(), manager.endpointNameForEveryCaller(cluster), "port 443 isn't routing");
+        }
+
+        /**
+         * With public and private access on and Floci's port 443 routing server names, the endpoint's name answers the
+         * node's address in the cluster's VPC and the address the query reached Floci's DNS on anywhere else, as EKS
+         * answers public clients with its public endpoint; without the route, or with public access off, every client
+         * gets the node's address, as before.
+         */
+        @Test
+        void theEndpointsNameAnswersFlocisAddressOutsideTheVpcWhilePort443ServesThePublicEndpoint() {
+            String host = PRIVATE_ID + ".gr7.us-east-1.eks.amazonaws.com";
+            TlsProxyServer proxy = Mockito.mock(TlsProxyServer.class);
+            when(proxy.routesServerNamesOn443()).thenReturn(true);
+            when(proxy.listensOn(anyString())).thenReturn(true);
+            manager.setTlsProxyServer(proxy);
+            Cluster cluster = startPrivateNode("public-api");
+            cluster.getResourcesVpcConfig().setEndpointPublicAccess(true);
+            ClientVpc inVpc = new ClientVpc("000000000000", "us-east-1", "vpc-1");
+            ClientVpc otherVpc = new ClientVpc("000000000000", "us-east-1", "vpc-2");
+            ClientVpc otherAccount = new ClientVpc("111111111111", "us-east-1", "vpc-1");
+
+            assertEquals(Optional.of(List.of("10.0.1.25")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", inVpc).map(DnsAnswer::addresses));
+            assertEquals(Optional.of(List.of("172.18.0.2")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", null).map(DnsAnswer::addresses));
+            assertEquals(Optional.of(List.of("172.18.0.2")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", otherVpc).map(DnsAnswer::addresses));
+            assertEquals(Optional.of(List.of("172.18.0.2")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", otherAccount).map(DnsAnswer::addresses));
+            assertEquals(Optional.of(List.of()),
+                    manager.resolveAuthoritative(host, 28, "172.18.0.2", null).map(DnsAnswer::addresses));
+
+            // An endpoint host that is an IP address is where clients on other machines reach Floci: they get it.
+            when(config.services().eks().endpointHost()).thenReturn(Optional.of("10.0.0.114"));
+            assertEquals(Optional.of(List.of("10.0.0.114")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", null).map(DnsAnswer::addresses));
+            assertEquals(Optional.of(List.of("10.0.1.25")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", inVpc).map(DnsAnswer::addresses));
+            when(config.services().eks().endpointHost()).thenReturn(Optional.of("[FD00::114]"));
+            assertEquals(Optional.of(List.of(new DnsRecord.Address(28, "fd00::114"))),
+                    manager.resolveAuthoritative(host, 28, "172.18.0.2", null).map(DnsAnswer::records));
+            assertEquals(Optional.of(List.of()),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", null).map(DnsAnswer::records));
+            // A host name keeps the address the query reached Floci's DNS on.
+            when(config.services().eks().endpointHost()).thenReturn(Optional.of("floci.example.test"));
+            assertEquals(Optional.of(List.of("172.18.0.2")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", otherVpc).map(DnsAnswer::addresses));
+
+            // Public access only: the public side for every client, the cluster's VPC among them.
+            cluster.getResourcesVpcConfig().setEndpointPrivateAccess(false);
+            assertEquals(Optional.of(List.of("172.18.0.2")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", inVpc).map(DnsAnswer::addresses));
+
+            // Private access only: the node's address for every client, as public DNS answers a private endpoint.
+            cluster.getResourcesVpcConfig().setEndpointPrivateAccess(true);
+            cluster.getResourcesVpcConfig().setEndpointPublicAccess(false);
+            assertEquals(Optional.of(List.of("10.0.1.25")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", null).map(DnsAnswer::addresses));
+
+            // No route on port 443: the node's address for every client, as before.
+            cluster.getResourcesVpcConfig().setEndpointPublicAccess(true);
+            when(proxy.routesServerNamesOn443()).thenReturn(false);
+            assertEquals(Optional.of(List.of("10.0.1.25")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", null).map(DnsAnswer::addresses));
+            cluster.getResourcesVpcConfig().setEndpointPrivateAccess(false);
+            assertEquals(Optional.empty(), manager.resolveAuthoritative(host, 1, "172.18.0.2", null));
+        }
+
+        /**
+         * Floci's port 443 routes server names but doesn't listen on the address the answer would name, as a native
+         * Floci on its loopback default asked on its Docker bridge: a client outside the cluster's VPC keeps the node's
+         * address while private access is on, and a public-only endpoint's name gets no answer, as before.
+         */
+        @Test
+        void theEndpointsNameKeepsTheNodesAddressWhenPort443DoesNotListenWhereTheAnswerPoints() {
+            String host = PRIVATE_ID + ".gr7.us-east-1.eks.amazonaws.com";
+            TlsProxyServer proxy = Mockito.mock(TlsProxyServer.class);
+            when(proxy.routesServerNamesOn443()).thenReturn(true);
+            when(proxy.listensOn("127.0.0.1")).thenReturn(true);
+            manager.setTlsProxyServer(proxy);
+            Cluster cluster = startPrivateNode("loopback-api");
+            cluster.getResourcesVpcConfig().setEndpointPublicAccess(true);
+            ClientVpc otherVpc = new ClientVpc("000000000000", "us-east-1", "vpc-2");
+
+            assertEquals(Optional.of(List.of("10.0.1.25")),
+                    manager.resolveAuthoritative(host, 1, "172.17.0.1", otherVpc).map(DnsAnswer::addresses));
+            when(config.services().eks().endpointHost()).thenReturn(Optional.of("10.0.0.114"));
+            assertEquals(Optional.of(List.of("10.0.1.25")),
+                    manager.resolveAuthoritative(host, 1, "172.17.0.1", null).map(DnsAnswer::addresses));
+            cluster.getResourcesVpcConfig().setEndpointPrivateAccess(false);
+            assertEquals(Optional.empty(), manager.resolveAuthoritative(host, 1, "172.17.0.1", null));
+
+            // Listening there: the public answer again.
+            when(proxy.listensOn("10.0.0.114")).thenReturn(true);
+            assertEquals(Optional.of(List.of("10.0.0.114")),
+                    manager.resolveAuthoritative(host, 1, "172.17.0.1", null).map(DnsAnswer::addresses));
+        }
+
+        /**
+         * Starting a cluster adds one route to Floci's port 443: a ClientHello naming the cluster's endpoint goes to its
+         * API server, where Floci reaches it, while its public access is on; any other name, or port, stays Floci's.
+         */
+        @Test
+        void port443SendsTheEndpointsNameToTheApiServerWhilePublicAccessIsOn() {
+            String host = PRIVATE_ID + ".gr7.us-east-1.eks.amazonaws.com";
+            TlsProxyServer proxy = Mockito.mock(TlsProxyServer.class);
+            manager.setTlsProxyServer(proxy);
+            Cluster cluster = startPrivateNode("routed-api");
+            Cluster second = privateCluster("second-api");
+            second.setIdentity(new ClusterIdentity(new OidcIdentity(
+                    "https://oidc.eks.us-east-1.amazonaws.com/id/FEDCBA9876543210FEDCBA9876543210")));
+            manager.startCluster(second);
+
+            ArgumentCaptor<IntPredicate> claims = ArgumentCaptor.forClass(IntPredicate.class);
+            ArgumentCaptor<TlsProxyServer.ServerNameRoute> route =
+                    ArgumentCaptor.forClass(TlsProxyServer.ServerNameRoute.class);
+            verify(proxy, times(1)).routeOwnedServerNames(claims.capture(), route.capture());
+            assertTrue(claims.getValue().test(443));
+            assertFalse(claims.getValue().test(4566));
+
+            assertNull(route.getValue().resolve(443, host, false), "public access is off");
+            cluster.getResourcesVpcConfig().setEndpointPublicAccess(true);
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host.toLowerCase(Locale.ROOT), false));
+            assertNull(route.getValue().resolve(443, "other.gr7.us-east-1.eks.amazonaws.com", true));
+            assertNull(route.getValue().resolve(443, null, true));
+
+            // An IPv4 cluster's default, as EKS stores it: every IPv4 client, and no IPv6 one.
+            cluster.getResourcesVpcConfig().setPublicAccessCidrs(List.of("0.0.0.0/0"));
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false, "198.51.100.7"));
+            assertEquals(TlsProxyServer.ServerNameTarget.REFUSED,
+                    route.getValue().resolve(443, host, false, "2001:db8::7"));
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false), "a client unknown passes every address's list");
+            // An IPv6 cluster's default adds ::/0, and one with none stored reads as it: IPv6 clients pass too.
+            cluster.setKubernetesNetworkConfig(new KubernetesNetworkConfig());
+            cluster.getKubernetesNetworkConfig().setIpFamily("ipv6");
+            cluster.getResourcesVpcConfig().setPublicAccessCidrs(List.of("0.0.0.0/0", "::/0"));
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false, "2001:db8::7"));
+            cluster.getResourcesVpcConfig().setPublicAccessCidrs(null);
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false, "2001:db8::7"));
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false));
+            // 0.0.0.0/0 alone on an IPv6 cluster admits no IPv6 client, nor a client unknown.
+            cluster.getResourcesVpcConfig().setPublicAccessCidrs(List.of("0.0.0.0/0"));
+            assertEquals(TlsProxyServer.ServerNameTarget.REFUSED,
+                    route.getValue().resolve(443, host, false, "2001:db8::7"));
+            assertEquals(TlsProxyServer.ServerNameTarget.REFUSED, route.getValue().resolve(443, host, false));
+            cluster.setKubernetesNetworkConfig(null);
+            // An update narrowing them reaches the running cluster: a client outside them is refused.
+            Cluster narrowed = privateCluster("routed-api");
+            narrowed.getResourcesVpcConfig().setEndpointPublicAccess(true);
+            narrowed.getResourcesVpcConfig().setPublicAccessCidrs(List.of("203.0.113.0/24"));
+            manager.endpointAccessChanged(narrowed);
+            assertEquals(TlsProxyServer.ServerNameTarget.REFUSED,
+                    route.getValue().resolve(443, host, false, "198.51.100.7"));
+            assertEquals(TlsProxyServer.ServerNameTarget.REFUSED, route.getValue().resolve(443, host, false));
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false, "203.0.113.9"));
+            assertEquals(TlsProxyServer.ServerNameTarget.REFUSED,
+                    route.getValue().resolve(443, host, false, "2001:db8::7"));
+            // A mixed list checks each client against the blocks of its own family.
+            narrowed.getResourcesVpcConfig().setPublicAccessCidrs(List.of("0.0.0.0/0", "2001:db8::/32"));
+            manager.endpointAccessChanged(narrowed, false);
+            assertEquals(TlsProxyServer.ServerNameTarget.REFUSED,
+                    route.getValue().resolve(443, host, false, "2001:db9::7"));
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false, "2001:db8::7"));
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false, "198.51.100.7"));
+            // The default however it is spelled.
+            narrowed.getResourcesVpcConfig().setPublicAccessCidrs(List.of("0.0.0.1/0"));
+            manager.endpointAccessChanged(narrowed, false);
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false));
+            assertEquals(new TlsProxyServer.ServerNameTarget("localhost", 6440, cluster.getArn()),
+                    route.getValue().resolve(443, host, false, "198.51.100.7"));
+            // Turning public access off reaches it too.
+            narrowed.getResourcesVpcConfig().setEndpointPublicAccess(false);
+            manager.endpointAccessChanged(narrowed);
+            assertNull(route.getValue().resolve(443, host, false, "203.0.113.9"));
+            // A node without an address in its VPC has no certificate for the name: it isn't served.
+            narrowed.getResourcesVpcConfig().setEndpointPublicAccess(true);
+            manager.endpointAccessChanged(narrowed);
+            cluster.setNodePrivateIp(null);
+            assertNull(route.getValue().resolve(443, host, false, "203.0.113.9"));
+        }
+
+        /**
+         * A surviving node whose certificate doesn't name the private endpoint, started before it, is replaced while the
+         * cluster's private access is on, so the endpoint's clients accept the certificate; one that names it is kept.
+         */
+        @Test
+        void aSurvivorIsReplacedWhenItsCertificateDoesNotNameThePrivateEndpoint() {
+            when(ec2Service.reserveVpcPrivateIp("000000000000", "us-east-1", "subnet-1", "10.0.1.25")).thenReturn(true);
+            String host = PRIVATE_ID + ".gr7.us-east-1.eks.amazonaws.com";
+            Consumer<Cluster> privateAccess = cluster -> {
+                cluster.setIdentity(new ClusterIdentity(new OidcIdentity(
+                        "https://oidc.eks.us-east-1.amazonaws.com/id/" + PRIVATE_ID)));
+                cluster.getResourcesVpcConfig().setEndpointPrivateAccess(true);
+            };
+
+            assertTrue(survivorReplaced(Map.of(), null, privateAccess));
+            assertFalse(survivorReplaced(Map.of("io.floci.eks.private-endpoint-host", host), null, privateAccess));
+            Consumer<Cluster> publicOnly = privateAccess.andThen(
+                    cluster -> cluster.getResourcesVpcConfig().setEndpointPrivateAccess(false));
+            assertFalse(survivorReplaced(Map.of(), null, publicOnly));
+
+            // With port 443 serving public endpoints, a public-only cluster's survivor needs the name too.
+            TlsProxyServer proxy = Mockito.mock(TlsProxyServer.class);
+            when(proxy.routesServerNamesOn443()).thenReturn(true);
+            when(proxy.listensOn(anyString())).thenReturn(true);
+            manager.setTlsProxyServer(proxy);
+            // Not while the proxy's bind of port 443 is unresolved or failed, as for an unprivileged Floci.
+            when(proxy.routesServerNamesOn443(anyLong())).thenReturn(false);
+            assertFalse(survivorReplaced(Map.of(), null, publicOnly));
+            when(proxy.routesServerNamesOn443(anyLong())).thenReturn(true);
+            assertTrue(survivorReplaced(Map.of(), null, publicOnly));
+            assertFalse(survivorReplaced(Map.of("io.floci.eks.private-endpoint-host", host), null, publicOnly));
+            assertFalse(survivorReplaced(Map.of(), null, publicOnly.andThen(
+                    cluster -> cluster.getResourcesVpcConfig().setEndpointPublicAccess(false))));
+        }
+
+        /**
+         * A surviving node whose certificate doesn't name the endpoint, kept because port 443 isn't bound yet, isn't
+         * served there nor answered by DNS: its clients would refuse the certificate. One that names it is.
+         */
+        @Test
+        void aSurvivorWithoutTheNameInItsCertificateIsNotServedOnPort443() {
+            when(ec2Service.reserveVpcPrivateIp("000000000000", "us-east-1", "subnet-1", "10.0.1.25")).thenReturn(true);
+            String host = PRIVATE_ID + ".gr7.us-east-1.eks.amazonaws.com";
+            TlsProxyServer proxy = Mockito.mock(TlsProxyServer.class);
+            when(proxy.routesServerNamesOn443()).thenReturn(true);
+            when(proxy.listensOn(anyString())).thenReturn(true);
+            manager.setTlsProxyServer(proxy);
+            Consumer<Cluster> publicOnly = cluster -> cluster.setIdentity(new ClusterIdentity(new OidcIdentity(
+                    "https://oidc.eks.us-east-1.amazonaws.com/id/" + PRIVATE_ID)));
+
+            assertFalse(survivorReplaced(Map.of(), null, publicOnly));
+            ArgumentCaptor<TlsProxyServer.ServerNameRoute> route =
+                    ArgumentCaptor.forClass(TlsProxyServer.ServerNameRoute.class);
+            verify(proxy).routeOwnedServerNames(any(), route.capture());
+            assertNull(route.getValue().resolve(443, host, false, "198.51.100.7"));
+            assertEquals(Optional.empty(), manager.resolveAuthoritative(host, 1, "172.18.0.2", null));
+
+            assertFalse(survivorReplaced(Map.of("io.floci.eks.private-endpoint-host", host), null, publicOnly));
+            assertNotNull(route.getValue().resolve(443, host, false, "198.51.100.7"));
+            assertEquals(Optional.of(List.of("172.18.0.2")),
+                    manager.resolveAuthoritative(host, 1, "172.18.0.2", null).map(DnsAnswer::addresses));
+        }
+
+        /**
+         * The node forwards port 443 as the active copy of the cluster says when it runs: a guest setup holding the copy
+         * it started with reads the access a later update saved, and a change of access reaches the running node off
+         * the caller's thread.
+         */
+        @Test
+        void theNodeForwardsTheEndpointAsTheClusterIsWhenItRuns() {
+            Cluster activeNode = startPrivateNode("private-api");
+            EksClusterManager spyManager = Mockito.spy(manager);
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(spyManager)
+                    .execInContainerForResult(anyString(), any(), anyInt());
+            String[] answer = EksPodNetworkRouting.buildPrivateEndpointCommand("10.0.1.25", 6443, true);
+            String[] stop = EksPodNetworkRouting.buildPrivateEndpointCommand("10.0.1.25", 6443, false);
+            Cluster started = privateCluster("private-api");
+            started.setNodePrivateIp("10.0.1.25");
+            started.setContainerId("cid-1");
+            Cluster updated = privateCluster("private-api");
+            updated.getResourcesVpcConfig().setEndpointPrivateAccess(false);
+            updated.getResourcesVpcConfig().setEndpointPublicAccess(true);
+            spyManager.endpointAccessChanged(updated);
+
+            spyManager.setUpGuest(started);
+
+            verify(spyManager).execInContainerForResult("cid-1", stop, 30);
+            verify(spyManager, never()).execInContainerForResult("cid-1", answer, 30);
+            updated.getResourcesVpcConfig().setEndpointPrivateAccess(true);
+            spyManager.endpointAccessChanged(updated);
+            verify(spyManager, timeout(5_000)).execInContainerForResult("cid-1", answer, 30);
+            // A change that leaves private access as it was, on the active copy itself, leaves the node's rule alone.
+            Cluster active = activeNode;
+            active.getResourcesVpcConfig().setPublicAccessCidrs(List.of("203.0.113.0/24"));
+            spyManager.endpointAccessChanged(active, false);
+            verify(spyManager, after(500).times(1)).execInContainerForResult("cid-1", answer, 30);
+
+            // A node replaced since is left alone: its successor sets its own rule.
+            Cluster replaced = privateCluster("private-api");
+            replaced.setNodePrivateIp("10.0.1.25");
+            spyManager.configurePrivateEndpoint(replaced, "cid-old");
+            verify(spyManager, never()).execInContainerForResult(eq("cid-old"), any(), anyInt());
+        }
+
+        /**
+         * A change of access returns while the node's rule is being set, by the guest setup or an earlier change, so
+         * UpdateClusterConfig, which holds EksService's monitor, never waits on an exec into the node.
+         */
+        @Test
+        void aChangeOfAccessDoesNotWaitForTheNodesRule() throws Exception {
+            Cluster cluster = startPrivateNode("private-api");
+            EksClusterManager spyManager = Mockito.spy(manager);
+            CountDownLatch execRunning = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            doAnswer(call -> {
+                execRunning.countDown();
+                release.await(10, TimeUnit.SECONDS);
+                return new ContainerExec.Result(0L, "", "", false);
+            }).when(spyManager).execInContainerForResult(anyString(), any(), anyInt());
+            Thread setup = Thread.ofVirtual().start(() -> spyManager.configurePrivateEndpoint(cluster, "cid-1"));
+            try {
+                assertTrue(execRunning.await(5, TimeUnit.SECONDS));
+                Cluster updated = privateCluster("private-api");
+                updated.getResourcesVpcConfig().setEndpointPrivateAccess(false);
+
+                assertTimeoutPreemptively(Duration.ofSeconds(2), () -> spyManager.endpointAccessChanged(updated));
+                assertEquals(Optional.empty(), spyManager.resolveAuthoritative(
+                        PRIVATE_ID + ".gr7.us-east-1.eks.amazonaws.com", 1));
+            } finally {
+                release.countDown();
+                setup.join(10_000);
+            }
+        }
+
+        /** {@link #privateCluster} started as a node at 10.0.1.25 in subnet-1 of vpc-1, in container cid-1. */
+        private Cluster startPrivateNode(String name) {
+            when(portAllocator.allocate(6440, 6499)).thenReturn(6440);
+            when(lifecycleManager.create(any())).thenReturn("cid-1");
+            when(lifecycleManager.startCreated(eq("cid-1"), any())).thenReturn(new ContainerInfo("cid-1", Map.of()));
+            when(ec2Service.allocateVpcPrivateIp("000000000000", "us-east-1", "subnet-1"))
+                    .thenReturn(Optional.of("10.0.1.25"));
+            when(ec2Service.attachContainerToVpc("000000000000", "us-east-1", "vpc-1", "subnet-1", "cid-1", "10.0.1.25"))
+                    .thenReturn(Optional.of("floci-vpc-1"));
+            Cluster cluster = privateCluster(name);
+            manager.startCluster(cluster);
+            return cluster;
+        }
+
+        private Cluster privateCluster(String name) {
+            Cluster cluster = vpcCluster(name, "vpc-1", List.of("subnet-1"));
+            cluster.setIdentity(new ClusterIdentity(new OidcIdentity(
+                    "https://oidc.eks.us-east-1.amazonaws.com/id/" + PRIVATE_ID)));
+            cluster.getResourcesVpcConfig().setEndpointPrivateAccess(true);
+            cluster.getResourcesVpcConfig().setEndpointPublicAccess(false);
+            return cluster;
+        }
+
         @Test
         void startClusterWithoutVpcOrWhenNoIpAllocatedOmitsNodeIpAndAttachment() {
             when(portAllocator.allocate(6440, 6499)).thenReturn(6440);
@@ -6094,6 +7759,26 @@ class EksClusterManagerTest {
             order.verify(ec2Service).attachContainerToVpc(
                     "000000000000", "us-east-1", "vpc-1", "subnet-1", "cid-recreated", "10.0.1.25");
             order.verify(lifecycleManager).startCreated(eq("cid-recreated"), any());
+        }
+
+        @Test
+        void aRestartReservesTheNodeAddressInTheSubnetItWasLeasedFromAfterTheSubnetListChanged() {
+            when(lifecycleManager.findByName("floci-eks-moved")).thenReturn(Optional.empty());
+            when(portAllocator.allocate(6440, 6499)).thenReturn(6440);
+            when(lifecycleManager.create(any())).thenReturn("cid-moved");
+            when(lifecycleManager.startCreated(eq("cid-moved"), any()))
+                    .thenReturn(new ContainerInfo("cid-moved", Map.of()));
+            when(ec2Service.reserveVpcPrivateIp("000000000000", "us-east-1", "subnet-1", "10.0.1.25"))
+                    .thenReturn(true);
+
+            Cluster cluster = vpcCluster("moved", "vpc-1", List.of("subnet-2", "subnet-1"));
+            cluster.setNodePrivateIp("10.0.1.25");
+            cluster.setNodeSubnetId("subnet-1");
+
+            manager.restoreCluster(cluster);
+
+            assertEquals("10.0.1.25", cluster.getNodePrivateIp());
+            verify(ec2Service, never()).reserveVpcPrivateIp("000000000000", "us-east-1", "subnet-2", "10.0.1.25");
         }
 
         @Test
@@ -6461,12 +8146,20 @@ class EksClusterManagerTest {
 
         /** Restores a cluster whose surviving node carries {@code podNetwork}; whether it was replaced. */
         private boolean survivorReplaced(String podNetwork, List<String> prefixes) {
-            Mockito.clearInvocations(lifecycleManager);
-            String name = "survivor-" + (++survivors);
-            Map<String, String> labels = new HashMap<>(survivingContainer("cid-" + name).getLabels());
+            Map<String, String> labels = new HashMap<>();
             if (podNetwork != null) {
                 labels.put("io.floci.eks.pod-network", podNetwork);
             }
+            return survivorReplaced(labels, prefixes, cluster -> { });
+        }
+
+        /** Whether a surviving node with {@code labels} on top of its own is replaced, its cluster set up by {@code setUp}. */
+        private boolean survivorReplaced(Map<String, String> extraLabels, List<String> prefixes,
+                                         Consumer<Cluster> setUp) {
+            Mockito.clearInvocations(lifecycleManager);
+            String name = "survivor-" + (++survivors);
+            Map<String, String> labels = new HashMap<>(survivingContainer("cid-" + name).getLabels());
+            labels.putAll(extraLabels);
             Container survivor = Mockito.mock(Container.class);
             when(survivor.getId()).thenReturn("cid-" + name);
             when(survivor.getLabels()).thenReturn(labels);
@@ -6480,6 +8173,7 @@ class EksClusterManagerTest {
             cluster.setDockerName("floci-eks-" + name);
             cluster.setNodePrivateIp("10.0.1.25");
             cluster.setNodePodPrefixes(prefixes);
+            setUp.accept(cluster);
             manager.restoreCluster(cluster);
             return Mockito.mockingDetails(lifecycleManager).getInvocations().stream()
                     .anyMatch(invocation -> invocation.getMethod().getName().equals("create"));
@@ -6578,6 +8272,46 @@ class EksClusterManagerTest {
             verify(ec2Service).attachContainerToVpc("000000000000", "us-east-1", "vpc-1", "subnet-1", "cid-old", "10.0.1.25");
         }
 
+        /**
+         * A replacement that fails before its node runs goes back to the old node, whose certificate doesn't name the
+         * endpoint: the endpoint isn't served on port 443 nor answered with Floci's address, as before the attempt.
+         */
+        @Test
+        void aFailedReplacementLeavesTheOldNodesCertificateNameInForce() {
+            when(lifecycleManager.create(any())).thenReturn("cid-new");
+            when(lifecycleManager.startCreated(eq("cid-new"), any()))
+                    .thenThrow(new RuntimeException("replacement failed"));
+            when(lifecycleManager.adopt(eq("cid-old"), eq(List.of(6443)), any()))
+                    .thenReturn(new ContainerInfo("cid-old", Map.of(), Map.of(6443, 6441)));
+            when(ec2Service.reserveVpcPrivateIp("000000000000", "us-east-1", "subnet-1", "10.0.1.25"))
+                    .thenReturn(true);
+            TlsProxyServer proxy = Mockito.mock(TlsProxyServer.class);
+            when(proxy.routesServerNamesOn443()).thenReturn(true);
+            when(proxy.listensOn(anyString())).thenReturn(true);
+            manager.setTlsProxyServer(proxy);
+            String id = "0123456789ABCDEF0123456789ABCDEF";
+            String host = id + ".gr7.us-east-1.eks.amazonaws.com";
+
+            Cluster cluster = vpcCluster("rollback-cluster", "vpc-1", List.of("subnet-1"));
+            cluster.setIdentity(new ClusterIdentity(new OidcIdentity(
+                    "https://oidc.eks.us-east-1.amazonaws.com/id/" + id)));
+            cluster.setDockerName("floci-eks-rollback-cluster");
+            cluster.setContainerId("cid-old");
+            cluster.setHostPort(6441);
+            cluster.setNodeInstanceType("t3.medium");
+            cluster.setNodePrivateIp("10.0.1.25");
+
+            assertFalse(manager.restartForNodeCapacity(cluster, "m5.large"));
+
+            assertEquals("cid-old", cluster.getContainerId());
+            assertEquals(Optional.of(host), EksService.privateEndpointHost(cluster));
+            assertEquals(Optional.empty(), manager.resolveAuthoritative(host, 1, "172.18.0.2", null));
+            ArgumentCaptor<TlsProxyServer.ServerNameRoute> route =
+                    ArgumentCaptor.forClass(TlsProxyServer.ServerNameRoute.class);
+            verify(proxy).routeOwnedServerNames(any(), route.capture());
+            assertNull(route.getValue().resolve(443, host, false, "198.51.100.7"));
+        }
+
         @Test
         void clusterCopyPreservesNodePrivateIpAndEksControllerStripsItFromWireResponses() throws Exception {
             Cluster cluster = vpcCluster("wire-cluster", "vpc-1", List.of("subnet-1"));
@@ -6587,7 +8321,9 @@ class EksClusterManagerTest {
             Cluster copy = cluster.copy();
             assertEquals("10.0.1.25", copy.getNodePrivateIp());
 
-            ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+            ObjectMapper mapper = JacksonConfig.jsonMapperBuilder()
+                    .findAndAddModules()
+                    .build();
             String persistedJson = mapper.writeValueAsString(cluster);
             assertTrue(persistedJson.contains("\"nodePrivateIp\":\"10.0.1.25\""));
             Cluster deserialized = mapper.readValue(persistedJson, Cluster.class);
@@ -6604,7 +8340,8 @@ class EksClusterManagerTest {
                     Mockito.mock(EksPodIdentityAssociationService.class),
                     Mockito.mock(EksAddonService.class),
                     mapper,
-                    Mockito.mock(EksClusterManager.class));
+                    Mockito.mock(EksClusterManager.class),
+                    null);
 
             for (Response response : List.of(
                     controller.createCluster(mapper.createObjectNode()),
@@ -6623,6 +8360,110 @@ class EksClusterManagerTest {
             assertEquals("internal-retry-token", cluster.getClientRequestToken());
         }
 
+        /**
+         * DescribeCluster gives a private-only cluster's private endpoint to a caller in its VPC while Floci's DNS
+         * resolves its name, and the published endpoint to any other caller, or to every caller without that DNS,
+         * leaving the stored cluster as it was.
+         */
+        @Test
+        void eksControllerGivesThePrivateEndpointToACallerInTheClustersVpc() {
+            ControllerOverCluster fixture = controllerOverCluster(true, false);
+            EksClusterManager manager = fixture.manager();
+            ClientVpcs clientVpcs = fixture.clientVpcs();
+            EksController controller = fixture.controller();
+            ClientVpc inItsVpc = new ClientVpc("000000000000", "us-east-1", "vpc-cluster");
+            String privateEndpoint = CONTROLLER_ENDPOINT_NAME;
+
+            when(manager.privateEndpointResolves()).thenReturn(true);
+            when(clientVpcs.ofCurrentRequest()).thenReturn(Optional.of(inItsVpc));
+            assertEquals(privateEndpoint, describedEndpoint(controller));
+            when(clientVpcs.ofCurrentRequest()).thenReturn(Optional.of(new ClientVpc("000000000000", "us-east-1",
+                    "vpc-other")));
+            assertEquals("https://localhost:6440", describedEndpoint(controller));
+            when(clientVpcs.ofCurrentRequest()).thenReturn(Optional.empty());
+            assertEquals("https://localhost:6440", describedEndpoint(controller));
+
+            when(manager.privateEndpointResolves()).thenReturn(false);
+            when(clientVpcs.ofCurrentRequest()).thenReturn(Optional.of(inItsVpc));
+            assertEquals("https://localhost:6440", describedEndpoint(controller), "without Floci's DNS");
+            assertEquals("https://localhost:6440", fixture.cluster().getEndpoint(), "the stored cluster");
+        }
+
+        /**
+         * While the manager gives every caller the endpoint's name, DescribeCluster returns it to a caller outside the
+         * cluster's VPC too, and to one Floci can't place, leaving the stored cluster as it was.
+         */
+        @Test
+        void eksControllerGivesEveryCallerTheEndpointNameWhileTheManagerReportsIt() {
+            String name = CONTROLLER_ENDPOINT_NAME;
+            ControllerOverCluster fixture = controllerOverCluster(false, true);
+            Cluster cluster = fixture.cluster();
+            EksService eksService = fixture.eksService();
+            EksClusterManager manager = fixture.manager();
+            ClientVpcs clientVpcs = fixture.clientVpcs();
+            EksController controller = fixture.controller();
+
+            when(clientVpcs.ofCurrentRequest()).thenReturn(Optional.empty());
+            assertEquals("https://localhost:6440", describedEndpoint(controller), "the name isn't reported");
+            when(manager.endpointNameForEveryCaller(any())).thenReturn(Optional.of(name));
+            assertEquals(name, describedEndpoint(controller));
+            when(clientVpcs.ofCurrentRequest()).thenReturn(Optional.of(new ClientVpc("000000000000", "us-east-1",
+                    "vpc-other")));
+            assertEquals(name, describedEndpoint(controller));
+            assertEquals("https://localhost:6440", cluster.getEndpoint(), "the stored cluster");
+
+            // DeleteCluster answers with the name read before the delete stopped the node, after which it isn't given.
+            when(eksService.deleteClusterInRequestRegion("private-api")).thenAnswer(inv -> {
+                when(manager.endpointNameForEveryCaller(any())).thenReturn(Optional.empty());
+                return cluster;
+            });
+            @SuppressWarnings("unchecked")
+            Map<String, Object> deleted = (Map<String, Object>) controller.deleteCluster("private-api").getEntity();
+            assertEquals(name, ((Cluster) deleted.get("cluster")).getEndpoint());
+        }
+
+        /** The endpoint name of the cluster {@link #controllerOverCluster} serves. */
+        private static final String CONTROLLER_ENDPOINT_NAME =
+                "https://0123456789ABCDEF0123456789ABCDEF.gr7.us-east-1.eks.amazonaws.com";
+
+        /** A controller over one stored cluster, {@code private-api}, with the mocks a test steers it by. */
+        private record ControllerOverCluster(Cluster cluster, EksService eksService, EksClusterManager manager,
+                                             ClientVpcs clientVpcs, EksController controller) {
+        }
+
+        /**
+         * A controller over {@code private-api}, a cluster in {@code vpc-cluster} published at
+         * {@code https://localhost:6440}, whose node has an address there, with the given endpoint access.
+         */
+        private static ControllerOverCluster controllerOverCluster(boolean privateAccess, boolean publicAccess) {
+            Cluster cluster = new Cluster();
+            cluster.setName("private-api");
+            cluster.setArn("arn:aws:eks:us-east-1:000000000000:cluster/private-api");
+            cluster.setEndpoint("https://localhost:6440");
+            cluster.setNodePrivateIp("10.0.1.25");
+            cluster.setIdentity(new ClusterIdentity(new OidcIdentity(
+                    "https://oidc.eks.us-east-1.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF")));
+            ResourcesVpcConfig vpc = new ResourcesVpcConfig();
+            vpc.setVpcId("vpc-cluster");
+            vpc.setEndpointPrivateAccess(privateAccess);
+            vpc.setEndpointPublicAccess(publicAccess);
+            cluster.setResourcesVpcConfig(vpc);
+            EksService eksService = Mockito.mock(EksService.class);
+            when(eksService.requireClusterInRequestRegion("private-api")).thenReturn(cluster);
+            EksClusterManager manager = Mockito.mock(EksClusterManager.class);
+            ClientVpcs clientVpcs = Mockito.mock(ClientVpcs.class);
+            EksController controller = new EksController(eksService, Mockito.mock(EksAccessEntryService.class),
+                    Mockito.mock(EksPodIdentityAssociationService.class), Mockito.mock(EksAddonService.class),
+                    new ObjectMapper(), manager, clientVpcs);
+            return new ControllerOverCluster(cluster, eksService, manager, clientVpcs, controller);
+        }
+
+        private static String describedEndpoint(EksController controller) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> body = (Map<String, Object>) controller.describeCluster("private-api").getEntity();
+            return ((Cluster) body.get("cluster")).getEndpoint();
+        }
+
         @Test
         void eksControllerStripsTokenFromAnOtherwiseBareCluster() throws Exception {
             Cluster cluster = new Cluster();
@@ -6636,14 +8477,44 @@ class EksClusterManagerTest {
                     Mockito.mock(EksAccessEntryService.class),
                     Mockito.mock(EksPodIdentityAssociationService.class),
                     Mockito.mock(EksAddonService.class),
-                    new ObjectMapper().findAndRegisterModules(),
-                    Mockito.mock(EksClusterManager.class));
+                    JacksonConfig.jsonMapperBuilder()
+                            .findAndAddModules()
+                            .build(),
+                    Mockito.mock(EksClusterManager.class),
+                    null);
 
             @SuppressWarnings("unchecked")
             Map<String, Object> body = (Map<String, Object>) controller.describeCluster("token-only").getEntity();
             Cluster response = (Cluster) body.get("cluster");
             assertNull(response.getClientRequestToken());
             assertEquals("internal-retry-token", cluster.getClientRequestToken());
+        }
+
+        @Test
+        void eksControllerReportsDefaultLoggingAndEgressModeForAStoredClusterWithNeither() {
+            Cluster cluster = new Cluster();
+            cluster.setName("legacy-wire");
+            cluster.setResourcesVpcConfig(new ResourcesVpcConfig());
+
+            EksService eksService = Mockito.mock(EksService.class);
+            when(eksService.requireClusterInRequestRegion("legacy-wire")).thenReturn(cluster);
+            EksController controller = new EksController(
+                    eksService,
+                    Mockito.mock(EksAccessEntryService.class),
+                    Mockito.mock(EksPodIdentityAssociationService.class),
+                    Mockito.mock(EksAddonService.class),
+                    JacksonConfig.jsonMapperBuilder()
+                            .findAndAddModules()
+                            .build(),
+                    Mockito.mock(EksClusterManager.class),
+                    null);
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> body = (Map<String, Object>) controller.describeCluster("legacy-wire").getEntity();
+            Cluster response = (Cluster) body.get("cluster");
+            assertEquals("AWS_MANAGED", response.getResourcesVpcConfig().getControlPlaneEgressMode());
+            assertNotNull(response.getLogging());
+            assertNull(cluster.getLogging());
         }
 
         @Test

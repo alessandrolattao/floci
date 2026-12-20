@@ -1,18 +1,18 @@
 package io.floci.aws.services.redshift;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.redshift.model.ScheduledAction;
+import io.floci.core.storage.InMemoryStorage;
 import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -51,7 +51,7 @@ class RedshiftScheduledActionQueryTest {
                 Clock.fixed(Instant.parse("2026-11-20T12:15:00Z"), ZoneOffset.UTC));
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         handler = new RedshiftQueryHandler(redshift, new RedshiftCredentialBroker(), config,
-                mock(RedshiftIamDbUserResolver.class), regionResolver, null, null, null, scheduledActions, null);
+                mock(RedshiftIamDbUserResolver.class), regionResolver, null, null, scheduledActions, null);
     }
 
     private static MultivaluedMap<String, String> createParams(String name) {

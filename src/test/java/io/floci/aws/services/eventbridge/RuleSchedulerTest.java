@@ -1,7 +1,7 @@
 package io.floci.aws.services.eventbridge;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.eventbridge.model.Rule;
 import io.floci.aws.services.eventbridge.model.RuleState;
 import io.floci.aws.services.eventbridge.model.Target;
@@ -210,6 +210,70 @@ class RuleSchedulerTest {
     }
 
     @Test
+    void overlappingRateRegistrationsCreateOneTimer() {
+        Vertx vertx = mock(Vertx.class);
+        ArgumentCaptor<Handler<Long>> fire = timerHandlerCaptor();
+        StoppingInvoker invoker = new StoppingInvoker(() -> { });
+        RuleScheduler scheduler = newScheduler(vertx, invoker);
+        AtomicInteger registrations = new AtomicInteger();
+        when(vertx.setPeriodic(anyLong(), fire.capture())).thenAnswer(call -> {
+            long id = registrations.incrementAndGet();
+            if (id == 1) {
+                scheduler.startScheduler(RULE_ARN, "rate(2 minutes)", () -> toScheduleData(enabledRule()));
+            }
+            return id;
+        });
+        scheduler.startScheduler(RULE_ARN, "rate(2 minutes)", () -> toScheduleData(enabledRule()));
+
+        verify(vertx, times(1)).setPeriodic(anyLong(), any());
+        fire.getValue().handle(1L);
+        assertEquals(1, invoker.invocationCount());
+        scheduler.stopScheduler(RULE_ARN);
+        verify(vertx).cancelTimer(1L);
+    }
+
+    @Test
+    void restartWhileAnOlderTimerIsBeingCreatedRetiresThatTimer() {
+        Vertx vertx = mock(Vertx.class);
+        ArgumentCaptor<Handler<Long>> fire = timerHandlerCaptor();
+        StoppingInvoker invoker = new StoppingInvoker(() -> { });
+        RuleScheduler scheduler = newScheduler(vertx, invoker);
+        when(vertx.setPeriodic(anyLong(), fire.capture())).thenAnswer(call -> {
+            if ((long) call.getArgument(0) == 120000L) {
+                scheduler.stopScheduler(RULE_ARN);
+                return 1L;
+            }
+            return 2L;
+        });
+        scheduler.startScheduler(RULE_ARN, "rate(2 minutes)", () -> toScheduleData(enabledRule()));
+
+        scheduler.startScheduler(RULE_ARN, "rate(5 minutes)", () -> toScheduleData(enabledRule()));
+
+        verify(vertx).cancelTimer(1L);
+        fire.getAllValues().get(0).handle(1L);
+        fire.getAllValues().get(1).handle(2L);
+        assertEquals(1, invoker.invocationCount());
+        scheduler.stopScheduler(RULE_ARN);
+        verify(vertx).cancelTimer(2L);
+    }
+
+    @Test
+    void alreadyQueuedRateCallbackCannotDeliverAfterRuleRestart() {
+        Vertx vertx = mock(Vertx.class);
+        ArgumentCaptor<Handler<Long>> fire = timerHandlerCaptor();
+        when(vertx.setPeriodic(anyLong(), fire.capture())).thenReturn(1L, 2L);
+        StoppingInvoker invoker = new StoppingInvoker(() -> { });
+        RuleScheduler scheduler = newScheduler(vertx, invoker);
+        scheduler.startScheduler(RULE_ARN, "rate(2 minutes)", () -> toScheduleData(enabledRule()));
+        scheduler.stopScheduler(RULE_ARN);
+        scheduler.startScheduler(RULE_ARN, "rate(2 minutes)", () -> toScheduleData(enabledRule()));
+
+        fire.getAllValues().get(0).handle(1L);
+        fire.getAllValues().get(1).handle(2L);
+        assertEquals(1, invoker.invocationCount());
+    }
+
+    @Test
     void rateTimerCallbackDeliversExactlyOnce() {
         Vertx vertx = mock(Vertx.class);
         ArgumentCaptor<Handler<Long>> fire = timerHandlerCaptor();
@@ -237,7 +301,7 @@ class RuleSchedulerTest {
             fire.getValue().handle(1L);
 
             assertEquals("2026-06-15T12:00:59Z",
-                    new ObjectMapper().readTree(invoker.eventJson()).path("time").asText(), expression);
+                    JacksonConfig.jsonMapper().readTree(invoker.eventJson()).path("time").asString(), expression);
         }
     }
 
@@ -274,7 +338,7 @@ class RuleSchedulerTest {
 
     private static RuleScheduler newScheduler(Vertx vertx, EventBridgeInvoker invoker, Clock clock) {
         TargetDispatcher dispatcher = new TargetDispatcher(invoker, null, "http://localhost:4566", Clock.systemUTC(), null);
-        return new RuleScheduler(vertx, testConfig(), new ObjectMapper(), dispatcher, clock);
+        return new RuleScheduler(vertx, testConfig(), JacksonConfig.jsonMapper(), dispatcher, clock);
     }
 
     /**
@@ -288,7 +352,7 @@ class RuleSchedulerTest {
         private final AtomicReference<String> eventJson = new AtomicReference<>();
 
         StoppingInvoker(Runnable onDelivery) {
-            super(null, null, null, new ObjectMapper(), testConfig());
+            super(null, null, null, JacksonConfig.jsonMapper(), testConfig());
             this.onDelivery = onDelivery;
         }
 

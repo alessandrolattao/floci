@@ -1,29 +1,34 @@
 package io.floci.aws.services.pipes;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.MissingNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
+import io.floci.aws.core.common.PaginatedResult;
+import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.SignedMarkers;
 import io.floci.aws.core.common.TagHandler;
 import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
-import io.floci.aws.core.storage.StorageJson;
 import io.floci.aws.services.pipes.model.DesiredState;
 import io.floci.aws.services.pipes.model.Pipe;
 import io.floci.aws.services.pipes.model.PipeState;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageJson;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.node.MissingNode;
+import tools.jackson.databind.node.ObjectNode;
 
+import java.math.BigInteger;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -43,15 +48,26 @@ public class PipesService implements TagHandler, ResourceProvider {
 
     private static final int MIN_PARALLELIZATION_FACTOR = 1;
     private static final int MAX_PARALLELIZATION_FACTOR = 10;
+    private static final int MAX_RETRY_ATTEMPTS = 10_000;
+    private static final int MIN_RECORD_AGE_SECONDS = 60;
+    private static final int MAX_RECORD_AGE_SECONDS = 604_800;
     private static final int MIN_REDSHIFT_SQLS = 1;
     private static final int MAX_REDSHIFT_SQLS = 40;
     private static final int MAX_REDSHIFT_SQL_LENGTH = 100_000;
+    // ListPipes models Limit as 1-100 and NextToken as 1-2048 characters.
+    private static final int MAX_PAGE_SIZE = 100;
+    private static final int MAX_TOKEN_LENGTH = 2048;
+    // AWS's answer for a token reused with other filters (the AWS emulator evaluation suite's
+    // check_list_pipes_next_token_with_changed_arguments_rejected); a signed marker cannot tell that
+    // token from one it never issued, so every token it does not recognise gets the same answer.
+    private static final String INVALID_TOKEN = "Parameter NextToken is not valid. Reason: Token invalid.";
 
     // CreatePipe refuses a target parameter that starts with $. and does not match this.
     private static final Pattern TARGET_PARAMETER_PATH = Pattern.compile("\\$(?:\\.[\\w/-]+|\\[(?:\\d+|\\*)])+");
 
     private final StorageBackend<String, Pipe> storage;
     private final RegionResolver regionResolver;
+    private final SignedMarkers listMarkers = new SignedMarkers(MAX_TOKEN_LENGTH);
     private final PipesPoller poller;
 
     @Inject
@@ -285,6 +301,34 @@ public class PipesService implements TagHandler, ResourceProvider {
                 .collect(Collectors.toList());
     }
 
+    /**
+     * One page of {@link #listPipes(String, String, String, DesiredState, PipeState, String)} in name order.
+     * ListPipes models Limit as 1 to 100 and NextToken as 1 to 2,048 characters. A token is signed for the
+     * account, the Region and the filters it was issued for, which it does not carry, so long filters
+     * cannot push it past that length and a token this instance did not issue is refused.
+     */
+    public PaginatedResult<Pipe> listPipes(String namePrefix, String sourcePrefix, String targetPrefix,
+                                           DesiredState desiredState, PipeState currentState,
+                                           Integer limit, String nextToken, String region) {
+        int pageSize = Pagination.checkPageSize(limit, MAX_PAGE_SIZE, MAX_PAGE_SIZE, "ValidationException");
+        return Pagination.slice(listPipes(namePrefix, sourcePrefix, targetPrefix, desiredState, currentState, region),
+                Pipe::getName, pageSize, nextToken, listMarkers,
+                listScope(region, namePrefix, sourcePrefix, targetPrefix, desiredState, currentState),
+                token -> new AwsException("ValidationException", INVALID_TOKEN, 400));
+    }
+
+    private String listScope(String region, String namePrefix, String sourcePrefix, String targetPrefix,
+                             DesiredState desiredState, PipeState currentState) {
+        String[] parts = {regionResolver.getAccountId(), region, namePrefix, sourcePrefix, targetPrefix,
+                desiredState == null ? null : desiredState.name(),
+                currentState == null ? null : currentState.name()};
+        StringBuilder scope = new StringBuilder("pipes:ListPipes");
+        for (String part : parts) {
+            scope.append(':').append(part == null ? "-1:" : part.length() + ":" + part);
+        }
+        return scope.toString();
+    }
+
     public synchronized Pipe startPipe(String name, String region) {
         String key = region + "::" + name;
         Pipe pipe = storage.get(key)
@@ -404,7 +448,7 @@ public class PipesService implements TagHandler, ResourceProvider {
     private void validateRedshiftTarget(JsonNode targetParameters) {
         JsonNode parameters = targetParameters == null
                 ? MissingNode.getInstance() : targetParameters.path("RedshiftDataParameters");
-        if (!parameters.path("Database").isTextual() || parameters.path("Database").asText().isBlank()) {
+        if (!parameters.path("Database").isString() || JsonNodes.asText(parameters.path("Database")).isBlank()) {
             throw new AwsException("ValidationException",
                     "TargetParameters.RedshiftDataParameters.Database is required for a Redshift target.", 400);
         }
@@ -415,7 +459,7 @@ public class PipesService implements TagHandler, ResourceProvider {
                             + " and " + MAX_REDSHIFT_SQLS + " statements for a Redshift target.", 400);
         }
         for (JsonNode sql : sqls) {
-            if (!sql.isTextual() || sql.asText().length() > MAX_REDSHIFT_SQL_LENGTH) {
+            if (!sql.isString() || JsonNodes.asText(sql).length() > MAX_REDSHIFT_SQL_LENGTH) {
                 throw new AwsException("ValidationException",
                         "Each entry of TargetParameters.RedshiftDataParameters.Sqls must be a string of at most "
                                 + MAX_REDSHIFT_SQL_LENGTH + " characters.", 400);
@@ -490,11 +534,11 @@ public class PipesService implements TagHandler, ResourceProvider {
             throw new AwsException("ValidationException",
                     "[object has missing required properties ([\"PartitionKey\"])]", 400);
         }
-        if (!partitionKey.isTextual()) {
+        if (!partitionKey.isString()) {
             throw new AwsException("ValidationException", "[instance type (" + jsonTypeName(partitionKey)
                     + ") does not match any allowed primitive type (allowed: [\"string\"])]", 400);
         }
-        String value = partitionKey.asText();
+        String value = JsonNodes.asText(partitionKey);
         int length = value.codePointCount(0, value.length());
         if (length > PipesTargetInvoker.MAX_PARTITION_KEY_LENGTH) {
             throw new AwsException("ValidationException", "[string \"" + value + "\" is too long (length: "
@@ -514,6 +558,9 @@ public class PipesService implements TagHandler, ResourceProvider {
         }
         if (node.isBoolean()) {
             return "boolean";
+        }
+        if (node.isString()) {
+            return "string";
         }
         return node.isObject() ? "object" : "array";
     }
@@ -549,10 +596,55 @@ public class PipesService implements TagHandler, ResourceProvider {
         }
         if (source.startsWith("smk://")) {
             requireKafkaParameters(sourceParameters, "SelfManagedKafkaParameters");
-        } else if (source.contains(":kafka:")) {
+        } else if (AwsArnUtils.isArnFor(source, "kafka")) {
             requireKafkaParameters(sourceParameters, "ManagedStreamingKafkaParameters");
         }
         validateParallelizationFactor(source, sourceParameters);
+        validateStreamRetryPolicy(sourceParameters, "KinesisStreamParameters");
+        validateStreamRetryPolicy(sourceParameters, "DynamoDBStreamParameters");
+    }
+
+    /**
+     * Applies the AWS bounds on a stream source's retry policy, with the messages AWS returns: -1 to 10000
+     * for {@code MaximumRetryAttempts}, and -1 or 60 to 604800 for {@code MaximumRecordAgeInSeconds}.
+     */
+    private static void validateStreamRetryPolicy(JsonNode sourceParameters, String parameterBlock) {
+        if (sourceParameters == null) {
+            return;
+        }
+        JsonNode block = sourceParameters.path(parameterBlock);
+        requireWithin(block.path("MaximumRetryAttempts"), -1, MAX_RETRY_ATTEMPTS);
+        JsonNode age = block.path("MaximumRecordAgeInSeconds");
+        requireWithin(age, -1, MAX_RECORD_AGE_SECONDS);
+        if (age.isIntegralNumber() && age.bigIntegerValue().compareTo(BigInteger.valueOf(-1)) > 0
+                && age.bigIntegerValue().compareTo(BigInteger.valueOf(MIN_RECORD_AGE_SECONDS)) < 0) {
+            throw validationFields(List.of(new ValidationField("MaximumRecordAgeInSeconds",
+                    "MaximumRecordAgeInSeconds must be either -1 (forever) or between " + MIN_RECORD_AGE_SECONDS
+                            + " and " + MAX_RECORD_AGE_SECONDS + " (inclusive)")));
+        }
+    }
+
+    /**
+     * Refuses a value that is not a JSON integer, or one outside {@code minimum..maximum}, in the words of AWS's
+     * schema check; an integer too large for an int is compared whole, not truncated.
+     */
+    private static void requireWithin(JsonNode value, int minimum, int maximum) {
+        if (value.isMissingNode() || value.isNull()) {
+            return;
+        }
+        if (!value.isIntegralNumber()) {
+            throw new AwsException("ValidationException", "[instance type (" + jsonTypeName(value)
+                    + ") does not match any allowed primitive type (allowed: [\"integer\"])]", 400);
+        }
+        BigInteger found = value.bigIntegerValue();
+        if (found.compareTo(BigInteger.valueOf(maximum)) > 0) {
+            throw new AwsException("ValidationException", "[numeric instance is greater than the required maximum "
+                    + "(maximum: " + maximum + ", found: " + found + ")]", 400);
+        }
+        if (found.compareTo(BigInteger.valueOf(minimum)) < 0) {
+            throw new AwsException("ValidationException", "[numeric instance is lower than the required minimum "
+                    + "(minimum: " + minimum + ", found: " + found + ")]", 400);
+        }
     }
 
     private void requireKafkaParameters(JsonNode sourceParameters, String parameterBlock) {
@@ -560,7 +652,7 @@ public class PipesService implements TagHandler, ResourceProvider {
             throw new AwsException("ValidationException",
                     "SourceParameters." + parameterBlock + " is required", 400);
         }
-        String topicName = sourceParameters.path(parameterBlock).path("TopicName").asText(null);
+        String topicName = JsonNodes.asText(sourceParameters.path(parameterBlock).path("TopicName"), null);
         if (topicName == null || topicName.isBlank()) {
             throw new AwsException("ValidationException",
                     "SourceParameters." + parameterBlock + ".TopicName is required", 400);
@@ -577,9 +669,9 @@ public class PipesService implements TagHandler, ResourceProvider {
             return;
         }
         validateParallelizationFactorBlock(sourceParameters, "KinesisStreamParameters",
-                "Kinesis stream", source.contains(":kinesis:"));
+                "Kinesis stream", AwsArnUtils.isArnFor(source, "kinesis"));
         validateParallelizationFactorBlock(sourceParameters, "DynamoDBStreamParameters",
-                "DynamoDB Stream", source.contains(":dynamodb:"));
+                "DynamoDB Stream", AwsArnUtils.isArnFor(source, "dynamodb"));
     }
 
     private void validateParallelizationFactorBlock(JsonNode sourceParameters, String parameterBlock,
@@ -603,12 +695,12 @@ public class PipesService implements TagHandler, ResourceProvider {
         }
         // canConvertToInt keeps a value wider than an int out of the bounds check: asLong would
         // hand back the low 64 bits of a BigInteger, so 2^64 + 5 would read as 5 and be accepted.
-        if (!factor.canConvertToInt()
-                || factor.intValue() < MIN_PARALLELIZATION_FACTOR
-                || factor.intValue() > MAX_PARALLELIZATION_FACTOR) {
+        if (!JsonNodes.canConvertToInt(factor)
+                || JsonNodes.intValue(factor) < MIN_PARALLELIZATION_FACTOR
+                || JsonNodes.intValue(factor) > MAX_PARALLELIZATION_FACTOR) {
             throw new AwsException("ValidationException",
                     property + " must be between " + MIN_PARALLELIZATION_FACTOR + " and "
-                            + MAX_PARALLELIZATION_FACTOR + " (got " + factor.asText() + ")", 400);
+                            + MAX_PARALLELIZATION_FACTOR + " (got " + JsonNodes.asText(factor) + ")", 400);
         }
     }
 }

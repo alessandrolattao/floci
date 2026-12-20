@@ -1,21 +1,22 @@
 package io.floci.aws.services.codeartifact;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.codeartifact.model.CodeArtifactRepository;
 import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.mockito.InOrder;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -67,7 +68,7 @@ class CodeArtifactNpmUpstreamRepositoryImporterTest {
         service = mock(CodeArtifactService.class);
         verdaccio = mock(VerdaccioSidecarClient.class);
         externalConnectionImporter = mock(CodeArtifactNpmExternalConnectionImporter.class);
-        importer = new CodeArtifactNpmUpstreamRepositoryImporter(service, verdaccio, new ObjectMapper(),
+        importer = new CodeArtifactNpmUpstreamRepositoryImporter(service, verdaccio, JacksonConfig.jsonMapper(),
                 externalConnectionImporter);
 
         CodeArtifactRepository repository = new CodeArtifactRepository();
@@ -104,7 +105,7 @@ class CodeArtifactNpmUpstreamRepositoryImporterTest {
     }
 
     private JsonNode upstreamDocument(String readme) {
-        ObjectNode doc = new ObjectMapper().createObjectNode();
+        ObjectNode doc = JacksonConfig.jsonMapper().createObjectNode();
         doc.put("name", PACKAGE_NAME);
         doc.put("readme", readme);
         ObjectNode versions = doc.putObject("versions");
@@ -320,9 +321,34 @@ class CodeArtifactNpmUpstreamRepositoryImporterTest {
         assertTrue(merged.isPresent());
         JsonNode versionDoc = merged.get().path("versions").path(VERSION);
         assertFalse(versionDoc.isMissingNode());
-        assertEquals(BASE_URL + PACKAGE_NAME + "/-/" + ASSET_NAME, versionDoc.path("dist").path("tarball").asText());
-        assertEquals(VERSION, merged.get().path("dist-tags").path("latest").asText());
+        assertEquals(BASE_URL + PACKAGE_NAME + "/-/" + ASSET_NAME, versionDoc.path("dist").path("tarball").asString());
+        assertEquals(VERSION, merged.get().path("dist-tags").path("latest").asString());
         verify(verdaccio).endUse(UPSTREAM_REPO_ID);
+    }
+
+    /**
+     * A version the upstream marked Unlisted is still downloadable there, but its list leaves it out (the User
+     * Guide's "is not included in the list of versions returned to package managers"), so this one does too, and a
+     * dist-tag naming it is not carried over.
+     */
+    @Test
+    void mergedPackumentLeavesOutAVersionTheUpstreamUnlisted() {
+        ObjectNode upstream = (ObjectNode) upstreamDocument("");
+        ObjectNode listed = ((ObjectNode) upstream.path("versions")).putObject("2.0.0");
+        listed.put("version", "2.0.0");
+        listed.putObject("dist").put("tarball", UPSTREAM_BASE_URL + PACKAGE_NAME + "/-/widget-2.0.0.tgz");
+        when(verdaccio.fetchPackageDocument(UPSTREAM_BASE_URL, null, PACKAGE_NAME)).thenReturn(Optional.of(upstream));
+        when(verdaccio.fetchPackageDocument(BASE_URL, null, PACKAGE_NAME)).thenReturn(Optional.empty());
+        when(service.containerBackedVersionsLeftOffPackageLists(OWNER, REGION, DOMAIN, UPSTREAM, "npm", null,
+                PACKAGE_NAME)).thenReturn(Set.of(VERSION));
+
+        Optional<ObjectNode> merged = importer.mergedPackument(REGION, DOMAIN, OWNER, REPOSITORY, REPO_ID, null,
+                PACKAGE_NAME, false);
+
+        assertTrue(merged.isPresent());
+        assertTrue(merged.get().path("versions").has("2.0.0"));
+        assertFalse(merged.get().path("versions").has(VERSION));
+        assertFalse(merged.get().path("dist-tags").has("latest"));
     }
 
     /**
@@ -407,8 +433,8 @@ class CodeArtifactNpmUpstreamRepositoryImporterTest {
 
         assertTrue(merged.isPresent());
         assertEquals(BASE_URL + PACKAGE_NAME + "/-/" + ASSET_NAME,
-                merged.get().path("versions").path(VERSION).path("dist").path("tarball").asText());
-        assertEquals("the readme", merged.get().path("readme").asText());
+                merged.get().path("versions").path(VERSION).path("dist").path("tarball").asString());
+        assertEquals("the readme", merged.get().path("readme").asString());
         verify(verdaccio, never()).fetchPackageDocument(UPSTREAM_BASE_URL, null, PACKAGE_NAME);
     }
 

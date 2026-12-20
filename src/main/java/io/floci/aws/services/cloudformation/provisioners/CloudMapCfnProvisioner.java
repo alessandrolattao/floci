@@ -1,10 +1,7 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.MissingNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.cloudmap.CloudMapService;
 import io.floci.aws.services.cloudmap.model.Namespace;
@@ -12,6 +9,11 @@ import io.floci.aws.services.cloudmap.model.Operation;
 import io.floci.aws.services.cloudmap.model.Service;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.MissingNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.math.BigInteger;
 import java.util.Arrays;
@@ -27,9 +29,9 @@ import java.util.UUID;
  * {@code Fn::GetAtt} exposes {@code Id} and {@code Arn}, plus {@code HostedZoneId} on a DNS
  * namespace and {@code Name} on a service.
  * Description, DnsConfig, HealthCheckConfig and Tags update in place, keeping the prior values to put
- * back when a later resource fails the update; a createOnly change replaces the resource through
- * {@link ReplacementCleanup}. A {@code Ref} to a Number parameter resolves to text, so the numeric
- * DnsConfig and health check fields are coerced back to JSON numbers.
+ * back when a later resource fails the update; a createOnly change replaces the resource, and the
+ * dispatcher records it through {@link ReplacementCleanup}. A {@code Ref} to a Number parameter
+ * resolves to text, so the numeric DnsConfig and health check fields are coerced back to JSON numbers.
  */
 @ApplicationScoped
 public class CloudMapCfnProvisioner implements CfnResourceProvisioner {
@@ -41,7 +43,7 @@ public class CloudMapCfnProvisioner implements CfnResourceProvisioner {
     private static final String CREATE_ONLY_ATTR = "__FlociCreateOnly";
     private static final String CREATE_ONLY_PRIOR_ATTR = "__FlociCreateOnlyPrior";
     private static final String SNAPSHOT_ATTR = "__FlociCloudMapUpdateSnapshot";
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private final CloudMapService cloudMapService;
 
@@ -62,7 +64,6 @@ public class CloudMapCfnProvisioner implements CfnResourceProvisioner {
             case PRIVATE_DNS_NAMESPACE, PUBLIC_DNS_NAMESPACE, HTTP_NAMESPACE -> provisionNamespace(r, props, ctx);
             case SERVICE -> provisionService(r, props, ctx);
         }
-        ReplacementCleanup.record(r, ctx, attributesBefore);
         if (ctx.isUpdate() && !ctx.priorPhysicalId().equals(r.getPhysicalId())) {
             r.getAttributes().put(CREATE_ONLY_PRIOR_ATTR, attributesBefore.getOrDefault(CREATE_ONLY_ATTR, ""));
         }
@@ -111,7 +112,7 @@ public class CloudMapCfnProvisioner implements CfnResourceProvisioner {
 
         String namespaceId = ctx.resolveOptional(props, "NamespaceId");
         if (namespaceId == null) {
-            namespaceId = dnsConfig.path("NamespaceId").textValue();
+            namespaceId = dnsConfig.path("NamespaceId").stringValue(null);
         }
         String name = ctx.resolveOptional(props, "Name");
         String type = ctx.resolveOptional(props, "Type");
@@ -160,8 +161,8 @@ public class CloudMapCfnProvisioner implements CfnResourceProvisioner {
     }
 
     private static void toNumber(JsonNode parent, String field) {
-        if (parent instanceof ObjectNode object && object.path(field).isTextual()) {
-            String text = object.path(field).textValue();
+        if (parent instanceof ObjectNode object && object.path(field).isString()) {
+            String text = object.path(field).stringValue(null);
             if (text.matches("\\d+")) {
                 object.put(field, new BigInteger(text));
             }
@@ -217,10 +218,10 @@ public class CloudMapCfnProvisioner implements CfnResourceProvisioner {
     /**
      * A replacement is undone through the cleanup record, an in-place update from the snapshot taken
      * before it. With neither, the provision failed before changing anything (every in-place
-     * mutation is preceded by the snapshot, every replacement followed by the record), so there is
-     * nothing to undo. {@link ReplacementCleanup} leaves {@code __Floci} attributes alone, so the
-     * createOnly record of the prior entity is put back here. A restore that throws leaves the
-     * snapshot for the next attempt.
+     * mutation is preceded by the snapshot, and the dispatcher records a replacement once
+     * provisioning succeeds), so there is nothing to undo. {@link ReplacementCleanup} leaves
+     * {@code __Floci} attributes alone, so the createOnly record of the prior entity is put back here.
+     * A restore that throws leaves the snapshot for the next attempt.
      */
     @Override
     public boolean rollbackUpdate(StackResource resource) {
@@ -245,19 +246,19 @@ public class CloudMapCfnProvisioner implements CfnResourceProvisioner {
         JsonNode snapshot;
         try {
             snapshot = MAPPER.readTree(raw);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Could not read the Cloud Map update snapshot for "
                     + resource.getLogicalId(), e);
         }
-        String description = snapshot.path("Description").textValue();
+        String description = snapshot.path("Description").stringValue(null);
         if (SERVICE.equals(resource.getResourceType())) {
             cloudMapService.updateService(resource.getPhysicalId(), description,
-                    snapshot.path("DnsConfig").textValue(), snapshot.path("HealthCheckConfig").textValue());
+                    snapshot.path("DnsConfig").stringValue(null), snapshot.path("HealthCheckConfig").stringValue(null));
         } else {
             cloudMapService.updateNamespace(resource.getPhysicalId(), description);
         }
         Map<String, String> tags = new HashMap<>();
-        snapshot.path("Tags").fields().forEachRemaining(tag -> tags.put(tag.getKey(), tag.getValue().asText()));
+        snapshot.path("Tags").properties().iterator().forEachRemaining(tag -> tags.put(tag.getKey(), JsonNodes.asText(tag.getValue())));
         reconcileTags(resource.getAttributes().get("Arn"), tags);
     }
 }

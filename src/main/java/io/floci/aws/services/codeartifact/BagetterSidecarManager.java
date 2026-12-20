@@ -1,7 +1,6 @@
 package io.floci.aws.services.codeartifact;
 
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.core.common.ContainerTeardown;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
@@ -10,6 +9,7 @@ import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
 import io.floci.aws.core.common.docker.PerKeyContainerPool;
 import io.floci.aws.core.common.docker.RunLabelledContainers;
+import io.floci.core.docker.ContainerTeardown;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
@@ -21,7 +21,7 @@ import java.util.UUID;
  * Starts and stops one BaGetter container per CodeArtifact repository backing the {@code nuget}
  * format, the same per-repository shape as Verdaccio (npm) and pypiserver (pypi) rather than
  * Reposilite's one shared instance. The HTTP protocol lives in {@link BagetterSidecarClient}.
- * Implements {@link ContainerTeardown} so reset, nuke, and shutdown stop every container this
+ * Implements {@link ContainerTeardown} so reset and shutdown stop every container this
  * manager started.
  *
  * <p>Configured with {@code ApiKey} left empty, matching the image's own shipped default: BaGetter
@@ -133,7 +133,7 @@ public class BagetterSidecarManager implements ContainerTeardown {
                 .withEnv("Mirror__Enabled", "false")
                 .withEnv("PackageDeletionBehavior", "HardDelete")
                 .withLoopbackPortBinding(BAGETTER_PORT, 0)
-                .withDockerNetwork(config.services().dockerNetwork())
+                .withDockerNetwork(config.docker().network())
                 .withEmbeddedDns()
                 .withLogRotation()
                 .build();

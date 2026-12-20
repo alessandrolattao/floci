@@ -1,10 +1,8 @@
 package io.floci.aws.services.codebuild;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.DockerClient;
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.core.common.docker.ContainerDetector;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.docker.CurrentContainerNetworkResolver;
 import io.floci.aws.services.ecs.container.EcsCredentialsProxy;
 import io.floci.aws.services.iam.IamService;
@@ -13,6 +11,7 @@ import io.floci.aws.testing.DockerAvailability;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.floci.aws.testing.TestImages;
 import io.floci.aws.testutil.FreePorts;
+import io.floci.core.docker.ContainerDetector;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
@@ -25,6 +24,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import tools.jackson.databind.JsonNode;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -198,10 +198,10 @@ class CodeBuildServiceRoleDockerNightlyIntegrationTest {
         String relativeUri = result("relative-uri.txt").strip();
         assertTrue(relativeUri.startsWith("/") && !relativeUri.contains("://"), relativeUri);
         assertTrue(result("credentials-headers.txt").contains(" 200 "), () -> result("credentials-headers.txt"));
-        JsonNode credentials = new ObjectMapper().readTree(result("credentials.json"));
+        JsonNode credentials = JacksonConfig.jsonMapper().readTree(result("credentials.json"));
         assertEquals(Set.of("AccessKeyId", "SecretAccessKey", "Token", "Expiration", "RoleArn"),
-                Set.copyOf(iterableToList(credentials.fieldNames())));
-        assertEquals(roleArn, credentials.get("RoleArn").asText());
+                Set.copyOf(iterableToList(credentials.propertyNames().iterator())));
+        assertEquals(roleArn, credentials.get("RoleArn").asString());
 
         assertEquals("granted listed", result("granted.txt").strip());
         assertTrue(result("other.txt").contains("AccessDenied"), () -> result("other.txt"));

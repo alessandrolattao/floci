@@ -1,9 +1,10 @@
 package io.floci.aws.services.eks;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.ReservedTags;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -19,7 +20,7 @@ import java.util.Set;
 public final class EksClusterArgs {
 
     private static final Logger LOG = Logger.getLogger(EksClusterArgs.class);
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     public enum Component {
         KUBELET("--kubelet-arg="),
@@ -36,6 +37,11 @@ public final class EksClusterArgs {
 
         public String flagPrefix() {
             return flagPrefix;
+        }
+
+        /** The component's name as k3s spells it, such as {@code kube-apiserver}. */
+        public String componentName() {
+            return flagPrefix.substring("--".length(), flagPrefix.length() - "-arg=".length());
         }
     }
 
@@ -81,6 +87,21 @@ public final class EksClusterArgs {
             "auditlogmaxage",
             "auditlogmaxbackup",
             "auditlogmaxsize"
+    );
+
+    /**
+     * Arguments Floci sets for kube-controller-manager: the key it signs Secret-backed service account tokens with,
+     * which must be the one the API server checks them against. Normalized without hyphens.
+     */
+    static final Set<String> FLOCI_MANAGED_CONTROLLER_MANAGER_FLAGS = Set.of(
+            "serviceaccountprivatekeyfile"
+    );
+
+    /** The arguments Floci manages for each component, which a cluster argument may not override. */
+    private static final Map<Component, Set<String>> FLOCI_MANAGED_FLAGS = Map.of(
+            Component.KUBELET, FLOCI_MANAGED_KUBELET_FLAGS,
+            Component.KUBE_APISERVER, FLOCI_MANAGED_APISERVER_FLAGS,
+            Component.KUBE_CONTROLLER_MANAGER, FLOCI_MANAGED_CONTROLLER_MANAGER_FLAGS
     );
 
     /**
@@ -297,22 +318,14 @@ public final class EksClusterArgs {
         String rawName = extractFlagName(flag);
         String flagName = normalizedFlagName(rawName);
 
-        if (component == Component.KUBELET) {
-            if (FLOCI_MANAGED_KUBELET_FLAGS.contains(flagName)) {
-                throw new CollisionException("Cluster argument '" + rawName
-                        + "' collides with Floci-managed kubelet argument. "
-                        + "Floci manages this argument for cluster operation and it cannot be overridden.");
-            }
-        } else if (component == Component.KUBE_APISERVER) {
-            if (FLOCI_MANAGED_APISERVER_FLAGS.contains(flagName)) {
-                throw new CollisionException("Cluster argument '" + rawName
-                        + "' collides with Floci-managed kube-apiserver argument. "
-                        + "Floci manages this argument for cluster operation and it cannot be overridden.");
-            }
-            if (REFUSED_APISERVER_FLAGS.contains(flagName)) {
-                throw new CollisionException("Cluster argument '" + rawName
-                        + "' is refused outright and cannot be configured.");
-            }
+        if (FLOCI_MANAGED_FLAGS.getOrDefault(component, Set.of()).contains(flagName)) {
+            throw new CollisionException("Cluster argument '" + rawName
+                    + "' collides with Floci-managed " + component.componentName() + " argument. "
+                    + "Floci manages this argument for cluster operation and it cannot be overridden.");
+        }
+        if (component == Component.KUBE_APISERVER && REFUSED_APISERVER_FLAGS.contains(flagName)) {
+            throw new CollisionException("Cluster argument '" + rawName
+                    + "' is refused outright and cannot be configured.");
         }
     }
 

@@ -1,10 +1,10 @@
 package io.floci.aws.services.cloudformation;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.CustomResourceLiveness;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Duration;
 import java.util.UUID;
@@ -73,7 +73,8 @@ public class CustomResourceResponseStore implements CustomResourceLiveness {
         if (entry != null) {
             entry.future.complete(response);
         } else {
-            LOG.debugv("Received custom-resource response for unknown token {0}", token);
+            // The token is a capability: it stays out of the log, even when nothing is waiting on it.
+            LOG.debug("Received a custom-resource response for an unknown token");
         }
     }
 
@@ -118,7 +119,7 @@ public class CustomResourceResponseStore implements CustomResourceLiveness {
     public JsonNode await(String token, Duration idleTimeout) throws TimeoutException {
         Pending entry = pending.get(token);
         if (entry == null) {
-            throw new IllegalStateException("No pending custom-resource token: " + token);
+            throw new IllegalStateException("No pending custom-resource token");
         }
         long idleNanos = idleTimeout.toNanos();
         // The budget measures idleness of the WAIT, so it starts when the caller begins waiting rather
@@ -145,7 +146,7 @@ public class CustomResourceResponseStore implements CustomResourceLiveness {
                     // This slice elapsed. A concurrent touch may have pushed lastActivity forward,
                     // in which case the next slice is positive again and the wait continues; if
                     // nothing touched, the guard above fails on the very next pass.
-                    LOG.tracev("Custom-resource wait slice elapsed for token {0}; rechecking liveness", token);
+                    LOG.trace("Custom-resource wait slice elapsed; rechecking liveness");
                 }
             }
         } catch (TimeoutException e) {

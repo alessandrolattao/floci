@@ -26,8 +26,9 @@ class EfsStoredResourceArnsTest {
 
     @BeforeEach
     void setUp() {
-        service = new EfsService(new InMemoryStorageFactory(ACCOUNT), new RegionResolver(REGION, ACCOUNT));
-        stored = new EfsStoredResourceArns(service);
+        service = new EfsService(new InMemoryStorageFactory(ACCOUNT), new RegionResolver(REGION, ACCOUNT),
+                EfsTestSubnets.ec2WithEverySubnet(REGION));
+        stored = new EfsStoredResourceArns(service, new RegionResolver(REGION, ACCOUNT));
         fileSystem = service.createFileSystem(new CreateFileSystemRequest(), REGION);
     }
 

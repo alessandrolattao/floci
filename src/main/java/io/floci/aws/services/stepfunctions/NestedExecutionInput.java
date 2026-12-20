@@ -1,8 +1,10 @@
 package io.floci.aws.services.stepfunctions;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JsonNodes;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * Encodes the child execution input for a nested {@code states:startExecution} Task, preserving the
@@ -46,15 +48,25 @@ public final class NestedExecutionInput {
      * Whether the resolved {@code Input} came from a top-level {@code "Input.$": "States.JsonToString(...)"}
      * template. Provenance is intentionally top-level and syntactic: {@code States.JsonToString} nested
      * inside another intrinsic (e.g. {@code States.Format(...)}) follows the plain-value rule, which is
-     * the safe direction. JSONata Tasks use {@code Arguments} (not {@code Parameters}) and are out of scope.
+     * the safe direction.
      */
     public static boolean isJsonToStringInput(JsonNode rawParameters) {
         if (rawParameters == null || !rawParameters.isObject()) {
             return false;
         }
         JsonNode inputDollar = rawParameters.get("Input.$");
-        return inputDollar != null && inputDollar.isTextual()
-                && "States.JsonToString".equals(intrinsicFunctionName(inputDollar.asText()));
+        return inputDollar != null && inputDollar.isString()
+                && "States.JsonToString".equals(intrinsicFunctionName(JsonNodes.asText(inputDollar)));
+    }
+
+    /**
+     * Whether a string {@code Input} is the JSON text of the child's input: a JSONPath Task whose
+     * {@code Input.$} is {@code States.JsonToString(...)}, or a JSONata Task ({@code rawParameters} is
+     * null, as it has no {@code Parameters} template), where {@code $string(...)} is how that text is
+     * written.
+     */
+    public static boolean readsInputAsJsonText(JsonNode rawParameters) {
+        return rawParameters == null || isJsonToStringInput(rawParameters);
     }
 
     /**
@@ -68,8 +80,7 @@ public final class NestedExecutionInput {
      *       string stays a JSON string literal)</li>
      * </ul>
      */
-    public static String childInput(JsonNode inputNode, boolean fromJsonToString, ObjectMapper mapper)
-            throws JsonProcessingException {
+    public static String childInput(JsonNode inputNode, boolean fromJsonToString, ObjectMapper mapper) {
         if (inputNode == null || inputNode.isMissingNode()) {
             return "{}";
         }
@@ -77,17 +88,17 @@ public final class NestedExecutionInput {
         // is). This guards a malformed template with colliding Input / Input.$ keys, where the winning
         // resolved value may not be JSON despite the Input.$ provenance. Such a value is quoted instead
         // of sent verbatim (avoiding parseInput's {} fallback).
-        if (fromJsonToString && inputNode.isTextual() && isJsonText(inputNode.asText(), mapper)) {
-            return inputNode.asText();
+        if (fromJsonToString && inputNode.isString() && isJsonText(JsonNodes.asText(inputNode), mapper)) {
+            return JsonNodes.asText(inputNode);
         }
         return mapper.writeValueAsString(inputNode);
     }
 
     private static boolean isJsonText(String text, ObjectMapper mapper) {
         try {
-            mapper.readTree(text);
-            return true;
-        } catch (JsonProcessingException e) {
+            return !mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(text).isMissingNode();
+        } catch (JacksonException e) {
             return false;
         }
     }

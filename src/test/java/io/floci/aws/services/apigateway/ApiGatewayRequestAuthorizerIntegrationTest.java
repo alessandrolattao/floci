@@ -1,7 +1,6 @@
 package io.floci.aws.services.apigateway;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
 import org.hamcrest.Matchers;
@@ -9,6 +8,8 @@ import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +23,7 @@ import java.util.concurrent.Future;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import static io.floci.aws.testing.ApiGatewayRequests.rootResourceId;
 import static io.restassured.RestAssured.given;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -49,7 +51,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
     private static final String ROLE_ARN = "arn:aws:iam::000000000000:role/lambda-role";
     private static final String REGION = "us-east-1";
     private static final String ACCOUNT = "000000000000";
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final ObjectMapper OBJECT_MAPPER = JacksonConfig.jsonMapper();
 
     // State shared across ordered tests
     private static String apiId;
@@ -116,10 +118,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
     @Test
     @Order(4)
     void getResources() {
-        rootId = given()
-                .when().get("/restapis/" + apiId + "/resources")
-                .then().statusCode(200)
-                .extract().path("item[0].id");
+        rootId = rootResourceId(apiId);
         assertNotNull(rootId);
     }
 
@@ -217,23 +216,23 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
         assertFalse(authorizer.isNull(), "authorizer context should be present in proxy response");
         assertFalse(authorizer.isMissingNode(), "authorizer context should be present in proxy response");
 
-        String receivedEventStr = authorizer.path("receivedEvent").asText(null);
+        String receivedEventStr = authorizer.path("receivedEvent").asString(null);
         assertNotNull(receivedEventStr, "authorizer should have embedded receivedEvent in context");
         assertFalse(receivedEventStr.isEmpty(), "receivedEvent should not be empty");
 
         JsonNode event = OBJECT_MAPPER.readTree(receivedEventStr);
 
         // type and methodArn
-        assertEquals("REQUEST", event.path("type").asText(null));
+        assertEquals("REQUEST", event.path("type").asString(null));
         assertFalse(event.path("methodArn").isMissingNode(), "methodArn must be present");
-        assertTrue(event.path("methodArn").asText("").contains(apiId), "methodArn must contain apiId");
+        assertTrue(event.path("methodArn").asString("").contains(apiId), "methodArn must contain apiId");
 
         // resource (matched template path) and actual path
-        assertEquals("/items/{id}", event.path("resource").asText(null),
+        assertEquals("/items/{id}", event.path("resource").asString(null),
                 "resource should be the matched resource path template");
-        assertEquals("/items/42", event.path("path").asText(null),
+        assertEquals("/items/42", event.path("path").asString(null),
                 "path should be the actual request path");
-        assertEquals("GET", event.path("httpMethod").asText(null));
+        assertEquals("GET", event.path("httpMethod").asString(null));
 
         // headers
         assertFalse(event.path("headers").isNull(), "headers must be non-null");
@@ -246,7 +245,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
         // queryStringParameters
         assertFalse(event.path("queryStringParameters").isNull(),
                 "queryStringParameters must be non-null when query params are present");
-        assertEquals("bar", event.path("queryStringParameters").path("foo").asText(null));
+        assertEquals("bar", event.path("queryStringParameters").path("foo").asString(null));
 
         // multiValueQueryStringParameters
         assertFalse(event.path("multiValueQueryStringParameters").isNull(),
@@ -255,7 +254,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
 
         // pathParameters
         assertFalse(event.path("pathParameters").isNull(), "pathParameters must be non-null");
-        assertEquals("42", event.path("pathParameters").path("id").asText(null));
+        assertEquals("42", event.path("pathParameters").path("id").asString(null));
 
         // stageVariables must be null (no stage variables configured)
         assertTrue(event.path("stageVariables").isNull(), "stageVariables must be null");
@@ -265,11 +264,11 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
         assertFalse(ctx.isNull(), "requestContext must be present");
         assertFalse(ctx.isMissingNode(), "requestContext must be present");
 
-        String requestId = ctx.path("requestId").asText(null);
+        String requestId = ctx.path("requestId").asString(null);
         assertNotNull(requestId, "requestContext.requestId must be non-null");
         assertFalse(requestId.isEmpty(), "requestContext.requestId must be non-empty");
 
-        assertEquals("127.0.0.1", ctx.path("identity").path("sourceIp").asText(null),
+        assertEquals("127.0.0.1", ctx.path("identity").path("sourceIp").asString(null),
                 "requestContext.identity.sourceIp must equal '127.0.0.1'");
         assertFalse(ctx.path("identity").path("userAgent").isMissingNode(),
                 "requestContext.identity.userAgent must be present");
@@ -279,25 +278,25 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 "requestContext.identity.apiKeyId must be null when no matching usage plan key exists");
         assertTrue(ctx.path("identity").path("clientCert").isNull(),
                 "requestContext.identity.clientCert must be null (mTLS not supported)");
-        assertEquals("/items/{id}", ctx.path("resourcePath").asText(null));
-        assertEquals("/items/42", ctx.path("path").asText(null),
+        assertEquals("/items/{id}", ctx.path("resourcePath").asString(null));
+        assertEquals("/items/42", ctx.path("path").asString(null),
                 "requestContext.path must equal the actual request path");
-        assertEquals("GET", ctx.path("httpMethod").asText(null));
-        assertEquals("prod", ctx.path("stage").asText(null));
-        assertEquals(ACCOUNT, ctx.path("accountId").asText(null),
+        assertEquals("GET", ctx.path("httpMethod").asString(null));
+        assertEquals("prod", ctx.path("stage").asString(null));
+        assertEquals(ACCOUNT, ctx.path("accountId").asString(null),
                 "requestContext.accountId must be present");
-        assertEquals(apiId, ctx.path("apiId").asText(null),
+        assertEquals(apiId, ctx.path("apiId").asString(null),
                 "requestContext.apiId must be present");
 
-        String resourceId = ctx.path("resourceId").asText(null);
+        String resourceId = ctx.path("resourceId").asString(null);
         assertNotNull(resourceId, "requestContext.resourceId must be non-null");
         assertFalse(resourceId.isEmpty(), "requestContext.resourceId must be non-empty");
 
-        assertEquals("localhost", ctx.path("domainName").asText(null));
-        assertEquals("localhost", ctx.path("domainPrefix").asText(null));
-        assertFalse(ctx.path("extendedRequestId").asText("").isEmpty(),
+        assertEquals("localhost", ctx.path("domainName").asString(null));
+        assertEquals("localhost", ctx.path("domainPrefix").asString(null));
+        assertFalse(ctx.path("extendedRequestId").asString("").isEmpty(),
                 "requestContext.extendedRequestId must be non-empty");
-        assertFalse(ctx.path("requestTime").asText("").isEmpty(), "requestContext.requestTime must be non-empty");
+        assertFalse(ctx.path("requestTime").asString("").isEmpty(), "requestContext.requestTime must be non-empty");
         assertTrue(ctx.path("requestTimeEpoch").asLong() > 0, "requestContext.requestTimeEpoch must be set");
     }
 
@@ -312,7 +311,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .extract().asString();
 
         JsonNode payload = OBJECT_MAPPER.readTree(response);
-        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asText(null);
+        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asString(null);
         assertNotNull(receivedEventStr);
 
         JsonNode event = OBJECT_MAPPER.readTree(receivedEventStr);
@@ -337,17 +336,17 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .extract().asString();
 
         JsonNode payload = OBJECT_MAPPER.readTree(response);
-        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asText(null);
+        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asString(null);
         assertNotNull(receivedEventStr);
 
         JsonNode event = OBJECT_MAPPER.readTree(receivedEventStr);
-        assertEquals("/items/42/", event.path("path").asText(null),
+        assertEquals("/items/42/", event.path("path").asString(null),
                 "authorizer event path must preserve the trailing slash");
-        assertEquals("/items/42/", event.path("requestContext").path("path").asText(null),
+        assertEquals("/items/42/", event.path("requestContext").path("path").asString(null),
                 "requestContext.path must preserve the trailing slash");
-        assertTrue(event.path("methodArn").asText("").endsWith("/items/42"),
+        assertTrue(event.path("methodArn").asString("").endsWith("/items/42"),
                 "methodArn keeps the normalized path, since it is matched against policy resources");
-        assertEquals("42", event.path("pathParameters").path("id").asText(null),
+        assertEquals("42", event.path("pathParameters").path("id").asString(null),
                 "path parameters must still be extracted from the normalized path");
     }
 
@@ -391,10 +390,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .then().statusCode(201)
                 .extract().path("id");
 
-        String tokenRootId = given()
-                .when().get("/restapis/" + tokenApiId + "/resources")
-                .then().statusCode(200)
-                .extract().path("item[0].id");
+        String tokenRootId = rootResourceId(tokenApiId);
 
         String secureResourceId = given()
                 .contentType(ContentType.JSON)
@@ -454,14 +450,14 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .extract().asString();
 
         JsonNode payload = OBJECT_MAPPER.readTree(response);
-        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asText(null);
+        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asString(null);
         assertNotNull(receivedEventStr, "TOKEN authorizer should embed receivedEvent in context");
 
         JsonNode event = OBJECT_MAPPER.readTree(receivedEventStr);
 
-        assertEquals("TOKEN", event.path("type").asText(null));
+        assertEquals("TOKEN", event.path("type").asString(null));
         assertFalse(event.path("methodArn").isMissingNode(), "methodArn must be present");
-        assertEquals("Bearer mytoken", event.path("authorizationToken").asText(null));
+        assertEquals("Bearer mytoken", event.path("authorizationToken").asString(null));
 
         // TOKEN event must NOT contain REQUEST-specific fields
         assertTrue(event.path("headers").isMissingNode() || event.path("headers").isNull(),
@@ -491,10 +487,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .then().statusCode(201)
                 .extract().path("id");
 
-        String noneRootId = given()
-                .when().get("/restapis/" + noneApiId + "/resources")
-                .then().statusCode(200)
-                .extract().path("item[0].id");
+        String noneRootId = rootResourceId(noneApiId);
 
         String openResourceId = given()
                 .contentType(ContentType.JSON)
@@ -577,10 +570,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .then().statusCode(201)
                 .extract().path("id");
 
-        String denyRootId = given()
-                .when().get("/restapis/" + denyApiId + "/resources")
-                .then().statusCode(200)
-                .extract().path("item[0].id");
+        String denyRootId = rootResourceId(denyApiId);
 
         String protectedResourceId = given()
                 .contentType(ContentType.JSON)
@@ -681,10 +671,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .then().statusCode(201)
                 .extract().path("id");
 
-        String svRootId = given()
-                .when().get("/restapis/" + stageVarApiId + "/resources")
-                .then().statusCode(200)
-                .extract().path("item[0].id");
+        String svRootId = rootResourceId(stageVarApiId);
 
         String resourceId = given()
                 .contentType(ContentType.JSON)
@@ -749,17 +736,17 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
         // Proxy event stageVariables
         JsonNode proxyStageVars = payload.path("stageVariables");
         assertFalse(proxyStageVars.isNull(), "proxy event stageVariables must be non-null");
-        assertEquals("test", proxyStageVars.path("env").asText(null));
-        assertEquals("v1", proxyStageVars.path("version").asText(null));
+        assertEquals("test", proxyStageVars.path("env").asString(null));
+        assertEquals("v1", proxyStageVars.path("version").asString(null));
 
         // Authorizer event stageVariables (embedded in context)
-        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asText(null);
+        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asString(null);
         assertNotNull(receivedEventStr);
         JsonNode authEvent = OBJECT_MAPPER.readTree(receivedEventStr);
         JsonNode authStageVars = authEvent.path("stageVariables");
         assertFalse(authStageVars.isNull(), "authorizer event stageVariables must be non-null");
-        assertEquals("test", authStageVars.path("env").asText(null));
-        assertEquals("v1", authStageVars.path("version").asText(null));
+        assertEquals("test", authStageVars.path("env").asString(null));
+        assertEquals("v1", authStageVars.path("version").asString(null));
     }
 
     // ──────────────────────────── API Key Resolution ────────────────────────────
@@ -798,10 +785,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .then().statusCode(201)
                 .extract().path("id");
 
-        String akRootId = given()
-                .when().get("/restapis/" + apiKeyApiId + "/resources")
-                .then().statusCode(200)
-                .extract().path("item[0].id");
+        String akRootId = rootResourceId(apiKeyApiId);
 
         String resourceId = given()
                 .contentType(ContentType.JSON)
@@ -911,15 +895,15 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .extract().asString();
 
         JsonNode payload = OBJECT_MAPPER.readTree(response);
-        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asText(null);
+        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asString(null);
         assertNotNull(receivedEventStr);
         JsonNode event = OBJECT_MAPPER.readTree(receivedEventStr);
 
         assertEquals("my-secret-api-key",
-                event.path("requestContext").path("identity").path("apiKey").asText(null),
+                event.path("requestContext").path("identity").path("apiKey").asString(null),
                 "identity.apiKey must equal the matched usage plan key value");
         assertEquals(apiKeyKeyId,
-                event.path("requestContext").path("identity").path("apiKeyId").asText(null),
+                event.path("requestContext").path("identity").path("apiKeyId").asString(null),
                 "identity.apiKeyId must equal the matched key's id, as GetApiKey expects");
     }
 
@@ -934,16 +918,16 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .extract().asString();
 
         JsonNode payload = OBJECT_MAPPER.readTree(response);
-        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asText(null);
+        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asString(null);
         assertNotNull(receivedEventStr);
         JsonNode event = OBJECT_MAPPER.readTree(receivedEventStr);
         JsonNode identity = event.path("requestContext").path("identity");
 
-        assertEquals("my-distinct-api-key", identity.path("apiKey").asText(null),
+        assertEquals("my-distinct-api-key", identity.path("apiKey").asString(null),
                 "identity.apiKey must equal the matched usage plan key value");
-        assertEquals(apiKeyDistinctKeyId, identity.path("apiKeyId").asText(null),
+        assertEquals(apiKeyDistinctKeyId, identity.path("apiKeyId").asString(null),
                 "identity.apiKeyId must equal the key's id even when it differs from its value");
-        assertNotEquals(identity.path("apiKey").asText(null), identity.path("apiKeyId").asText(null),
+        assertNotEquals(identity.path("apiKey").asString(null), identity.path("apiKeyId").asString(null),
                 "apiKey and apiKeyId must not be conflated when generateDistinctId produced different values");
     }
 
@@ -957,7 +941,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .extract().asString();
 
         JsonNode payload = OBJECT_MAPPER.readTree(response);
-        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asText(null);
+        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asString(null);
         assertNotNull(receivedEventStr);
         JsonNode event = OBJECT_MAPPER.readTree(receivedEventStr);
 
@@ -978,7 +962,7 @@ class ApiGatewayRequestAuthorizerIntegrationTest {
                 .extract().asString();
 
         JsonNode payload = OBJECT_MAPPER.readTree(response);
-        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asText(null);
+        String receivedEventStr = payload.path("authorizer").path("receivedEvent").asString(null);
         assertNotNull(receivedEventStr);
         JsonNode event = OBJECT_MAPPER.readTree(receivedEventStr);
 

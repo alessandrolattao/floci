@@ -1,22 +1,22 @@
 package io.floci.aws.services.glue;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestScopes;
-import io.floci.aws.core.common.Resettable;
 import io.floci.aws.core.storage.RegionScopedStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.glue.model.ExecutionProperty;
 import io.floci.aws.services.glue.model.Job;
 import io.floci.aws.services.glue.model.JobRun;
 import io.floci.aws.services.glue.model.JobRunBookkeeping;
+import io.floci.core.lifecycle.Resettable;
+import io.floci.core.storage.StorageBackend;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -160,7 +160,7 @@ public class GlueJobRunService implements Resettable {
      */
     public synchronized JobRun startJobRun(String jobName, String previousRunId, JobRun overrides,
                                            String originRunId, String workflowRunId) {
-        Job job = glueService.getJob(jobName);
+        Job job = glueService.findJob(jobName).orElseThrow(GlueErrors::jobStartMetadataMissing);
         // The job's own Timeout is stored as given by CreateJob/UpdateJob, so check what the run inherits.
         Integer timeout = firstNonNull(overrides.getTimeout(), job.getTimeout());
         if (timeout != null && timeout < 1) {
@@ -272,7 +272,7 @@ public class GlueJobRunService implements Resettable {
                     .orElse(null);
             if (run == null) {
                 errors.add(new StopError(jobName, runId, "EntityNotFoundException",
-                        "Job run " + runId + " not found for job " + jobName));
+                        GlueErrors.jobRunNotFound().getMessage()));
                 continue;
             }
             settle(run);
@@ -409,10 +409,12 @@ public class GlueJobRunService implements Resettable {
 
     private void launch(JobRun run, Job job, Map<String, String> arguments) {
         Duration timeout = run.getTimeout() == null ? Duration.ZERO : Duration.ofMinutes(run.getTimeout());
+        List<String> connections = job.getConnections() != null && job.getConnections().getConnections() != null
+                ? job.getConnections().getConnections() : List.of();
         GlueScriptRunner.Run request = new GlueScriptRunner.Run(run.getId(), job.getName(),
                 regionResolver.getAccountId(), regionResolver.getRegion(), job.getRole(),
                 job.getCommand().getScriptLocation(), GlueScriptRunner.argumentList(arguments), image,
-                dockerNetwork, run.getStartedOn(), timeout);
+                dockerNetwork, run.getStartedOn(), timeout, connections);
         executing.add(run.getId());
         long launchedIn = generation;
         try {
@@ -607,8 +609,7 @@ public class GlueJobRunService implements Resettable {
     private JobRun findRun(String jobName, String runId) {
         return runStore.get(runId)
                 .filter(run -> jobName.equals(run.getJobName()))
-                .orElseThrow(() -> new AwsException("EntityNotFoundException",
-                        "Job run " + runId + " not found for job " + jobName, 400));
+                .orElseThrow(GlueErrors::jobRunNotFound);
     }
 
     private List<JobRun> runsOf(String jobName) {

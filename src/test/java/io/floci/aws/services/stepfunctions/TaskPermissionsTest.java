@@ -1,8 +1,7 @@
 package io.floci.aws.services.stepfunctions;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.PassedRoleLookups;
 import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
@@ -19,9 +18,13 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,7 +44,7 @@ import static org.mockito.Mockito.when;
 @ResourceLock(ParallelLocks.PORTS)
 class TaskPermissionsTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final String ACCOUNT = "111122223333";
     private static final String TOPIC = "arn:aws:sns:eu-west-1:111122223333:orders";
     private static final String REDSHIFT_CLUSTER = "arn:aws:redshift:eu-west-1:111122223333:cluster:orders";
@@ -662,6 +665,28 @@ class TaskPermissionsTest {
                 TaskPermissions.of(integration("elasticmapreduce:addStep"), json(request), machine("aws")).orElseThrow());
     }
 
+    /**
+     * An addStep's {@code AddJobFlowSteps} is read as the integration sends it, the step's {@code ExecutionRoleArn}
+     * included, which the same request made directly carries as {@code elasticmapreduce:ExecutionRoleArn}.
+     */
+    @Test
+    void anAddStepIsReadAsTheRequestTheIntegrationSends() throws Exception {
+        List<JsonNode> read = new ArrayList<>();
+        TaskPermissions.CheckKeys keys = (operation, request, region, accountId, check) -> {
+            read.add(request);
+            return List.of(check.context());
+        };
+        String role = "\"ExecutionRoleArn\":\"arn:aws:iam::" + ACCOUNT + ":role/runtime\"";
+
+        TaskPermissions.of(integration("elasticmapreduce:addStep"),
+                json("{\"ClusterId\":\"j-1\",\"Step\":{\"Name\":\"s\"}," + role + "}"), machine("aws"), null, null,
+                false, new TaskPermissions.ControlServices(null, null, null, null, null),
+                new TaskPermissions.RequestLookups(null, null, keys)).orElseThrow();
+
+        assertEquals(List.of(json("{\"JobFlowId\":\"j-1\",\"Steps\":[{\"Name\":\"s\"}]," + role + "}")),
+                read.stream().distinct().toList());
+    }
+
     @Test
     void theClusterIsInTheStateMachinesPartition() throws Exception {
         assertEquals(List.of(new Permission("elasticmapreduce:AddJobFlowSteps",
@@ -753,12 +778,15 @@ class TaskPermissionsTest {
     @ParameterizedTest
     @ValueSource(strings = {"ecs:runTask", "ecs:runTask.sync"})
     void runTaskNeedsPassRoleOnTheTaskDefinitionsRolesAndAnOverride(String tail) throws Exception {
+        // An override takes the role's ARN: "The Amazon Resource Name (ARN) of the role that containers in this task can
+        // assume".
         assertEquals(List.of(new Permission("ecs:RunTask", TASK_DEFINITION),
+                        new Permission("iam:PassRole", "arn:aws:iam::111122223333:role/override", TO_ECS_TASKS),
                         new Permission("iam:PassRole", TASK_ROLE, TO_ECS_TASKS),
-                        new Permission("iam:PassRole", EXECUTION_ROLE, TO_ECS_TASKS),
-                        new Permission("iam:PassRole", "arn:aws:iam::111122223333:role/override", TO_ECS_TASKS)),
+                        new Permission("iam:PassRole", EXECUTION_ROLE, TO_ECS_TASKS)),
                 TaskPermissions.of(integration(tail),
-                        json("{\"TaskDefinition\":\"orders\",\"Overrides\":{\"TaskRoleArn\":\"override\"}}"),
+                        json("{\"TaskDefinition\":\"orders\",\"Overrides\":{\"TaskRoleArn\":"
+                                + "\"arn:aws:iam::111122223333:role/override\"}}"),
                         machine("aws"), null, ecs(), false, new TaskPermissions.ControlServices(null, null, null, null, null),
                         roles()).orElseThrow().permissions());
     }
@@ -828,6 +856,178 @@ class TaskPermissionsTest {
                         .orElseThrow().permissions());
     }
 
+    private static final Map<String, List<String>> TAGGED =
+            Map.of("aws:RequestTag/team", List.of("data"), "aws:TagKeys", List.of("team"));
+
+    /** {@link #TAGGED} with the create action a tagging action that takes {@code <namespace>:CreateAction} is given. */
+    private static Map<String, List<String>> tagged(String namespace, String operation) {
+        Map<String, List<String>> context = new LinkedHashMap<>(TAGGED);
+        context.put(namespace + ":CreateAction", List.of(operation));
+        return context;
+    }
+
+    /**
+     * The tags a RunTask sends need {@code ecs:TagResource}, with the call that tags as {@code ecs:CreateAction}, on
+     * what the request-resources table gives the call, and RunTask itself is checked with them, as a direct RunTask is.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"ecs:runTask", "ecs:runTask.sync"})
+    void tagsARunTaskSendsNeedTagResource(String tail) throws Exception {
+        assertEquals(List.of(new Permission("ecs:RunTask", TASK_DEFINITION, TAGGED),
+                        new Permission("iam:PassRole", TASK_ROLE, TO_ECS_TASKS),
+                        new Permission("iam:PassRole", EXECUTION_ROLE, TO_ECS_TASKS),
+                        new Permission("ecs:TagResource", TASK_DEFINITION, tagged("ecs", "RunTask"))),
+                TaskPermissions.of(integration(tail),
+                        json("{\"TaskDefinition\":\"orders\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}"),
+                        machine("aws"), null, ecs(), false, new TaskPermissions.ControlServices(null, null, null, null, null),
+                        roles()).orElseThrow().permissions());
+    }
+
+    /**
+     * Each check of a RunTask is checked with every set of condition keys the same request made directly gives it, the
+     * keys read from the request ECS gets, in the state machine's Region and account: the reader here gives RunTask
+     * two sets beside its tags, and PassRole and TagResource their own.
+     */
+    @Test
+    void eachCheckTakesEverySetOfKeysTheSameRequestGivesIt() throws Exception {
+        List<String> asked = new ArrayList<>();
+        TaskPermissions.CheckKeys keys = (operation, request, region, accountId, check) -> {
+            asked.add(operation + " " + request.path("taskDefinition").asText() + " " + region + " " + accountId);
+            if (!"ecs:RunTask".equals(check.action())) {
+                return List.of(check.context());
+            }
+            return List.of(inCluster(check.context(), "a"), inCluster(check.context(), "b"));
+        };
+
+        assertEquals(List.of(new Permission("ecs:RunTask", TASK_DEFINITION, inCluster(TAGGED, "a")),
+                        new Permission("ecs:RunTask", TASK_DEFINITION, inCluster(TAGGED, "b")),
+                        new Permission("iam:PassRole", TASK_ROLE, TO_ECS_TASKS),
+                        new Permission("iam:PassRole", EXECUTION_ROLE, TO_ECS_TASKS),
+                        new Permission("ecs:TagResource", TASK_DEFINITION, tagged("ecs", "RunTask"))),
+                TaskPermissions.of(integration("ecs:runTask"),
+                        json("{\"TaskDefinition\":\"orders\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}"),
+                        machine("aws"), null, ecs(), false,
+                        new TaskPermissions.ControlServices(null, null, null, null, null),
+                        new TaskPermissions.RequestLookups(roles().roles(), null, keys)).orElseThrow().permissions());
+        assertEquals(Set.of("ecs:RunTask orders eu-west-1 " + ACCOUNT), Set.copyOf(asked));
+    }
+
+    private static Map<String, List<String>> inCluster(Map<String, List<String>> context, String cluster) {
+        Map<String, List<String>> keys = new LinkedHashMap<>(context);
+        keys.put("ecs:cluster", List.of(cluster));
+        return keys;
+    }
+
+    /**
+     * Propagating the task definition's tags adds nothing to check: the tags a RunTask is authorized for are the ones
+     * it sends, as a direct RunTask's are, and the definition's were authorized when they were put on it.
+     */
+    @Test
+    void propagatingTheDefinitionsTagsChecksOnlyTheTagsSent() throws Exception {
+        String tagged = "{\"TaskDefinition\":\"orders\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]";
+        assertEquals(TaskPermissions.of(integration("ecs:runTask"), json(tagged + "}"), machine("aws"), null, ecs(),
+                        false, new TaskPermissions.ControlServices(null, null, null, null, null), roles()).orElseThrow(),
+                TaskPermissions.of(integration("ecs:runTask"),
+                        json(tagged + ",\"PropagateTags\":\"TASK_DEFINITION\"}"), machine("aws"), null, ecs(), false,
+                        new TaskPermissions.ControlServices(null, null, null, null, null), roles()).orElseThrow());
+    }
+
+    /** A RunTask ECS answers needs nothing, whatever tags it sends. */
+    @Test
+    void aRunTaskNamingNoDefinitionNeedsNoTagResource() throws Exception {
+        assertEquals(List.of(), TaskPermissions.of(integration("ecs:runTask"),
+                json("{\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}"), machine("aws"), null, ecs(), false,
+                new TaskPermissions.ControlServices(null, null, null, null, null), roles()).orElseThrow().permissions());
+    }
+
+    /**
+     * The tags a cluster is created with need {@code elasticmapreduce:AddTags}, which takes no create action, on any
+     * resource as {@code RunJobFlow} acts on none, and {@code RunJobFlow} itself is checked with them.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"elasticmapreduce:createCluster", "elasticmapreduce:createCluster.sync"})
+    void tagsAClusterIsCreatedWithNeedAddTags(String tail) throws Exception {
+        assertEquals(List.of(new Permission("elasticmapreduce:RunJobFlow", "*", TAGGED),
+                        new Permission("elasticmapreduce:AddTags", "*", TAGGED)),
+                TaskPermissions.of(integration(tail),
+                        json("{\"Name\":\"c\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}"),
+                        machine("aws")).orElseThrow().permissions());
+    }
+
+    /**
+     * The tags a stack or stack set operation sends need {@code cloudformation:TagResource}, with the operation as
+     * {@code cloudformation:CreateAction}, on the stack or stack set it acts on, or on the one it makes: the change set
+     * of a CreateChangeSet, and the stack of a CreateStack, its id open, as the request-resources table marks that stack
+     * made. The operation itself is checked with them, as the same request made directly is.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "createStack|{\"StackName\":\"s\"}|stack/s/id|stack/s/*",
+            "updateStack|{\"StackName\":\"s\"}|stack/s/id|stack/s/id",
+            "createChangeSet|{\"StackName\":\"new\",\"ChangeSetName\":\"c\"}|stack/new/*|changeSet/c/*",
+            "updateStackSet|{\"StackSetName\":\"ss\"}|stackset/ss:id|stackset/ss:id"})
+    void tagsAStackOperationSendsNeedTagResource(String api, String request, String resource, String taggedResource)
+            throws Exception {
+        String operation = AslExecutor.capitalizeFirst(api);
+        String arn = "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":" + resource;
+        String taggedArn = "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":" + taggedResource;
+        ObjectNode tagged = (ObjectNode) json(request);
+        tagged.putArray("Tags").addObject().put("Key", "team").put("Value", "data");
+        List<Permission> permissions = control("aws-sdk:cloudformation:" + api, tagged.toString(), stacks(), null, null,
+                false).permissions();
+
+        assertEquals(new Permission("cloudformation:" + operation, arn, TAGGED), permissions.getFirst());
+        assertEquals(new Permission("cloudformation:TagResource", taggedArn, tagged("cloudformation", operation)),
+                permissions.getLast());
+        assertTrue(permissions.stream().noneMatch(permission -> permission.conditionKeys().isEmpty()
+                && permission.action().equals("cloudformation:" + operation)), permissions.toString());
+    }
+
+    /** A stack set created with tags tags the stack set it makes. */
+    @Test
+    void tagsAStackSetIsCreatedWithNeedTagResourceOnTheStackSet() throws Exception {
+        List<Permission> permissions = control("aws-sdk:cloudformation:createStackSet",
+                "{\"StackSetName\":\"n\",\"PermissionModel\":\"SERVICE_MANAGED\","
+                        + "\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}").permissions();
+
+        assertEquals(List.of(new Permission("cloudformation:CreateStackSet", "*", TAGGED),
+                new Permission("cloudformation:TagResource",
+                        "arn:aws:cloudformation:eu-west-1:" + ACCOUNT + ":stackset/n:*",
+                        tagged("cloudformation", "CreateStackSet"))), permissions);
+    }
+
+    /** A stack operation sending no tags needs no tagging action. */
+    @ParameterizedTest
+    @ValueSource(strings = {"createStack", "updateStack", "createChangeSet"})
+    void aStackOperationSendingNoTagsNeedsNoTagResource(String api) throws Exception {
+        assertTrue(control("aws-sdk:cloudformation:" + api, "{\"StackName\":\"s\",\"Tags\":[]}", stacks(), null,
+                null, false).permissions().stream()
+                .noneMatch(permission -> permission.action().equals("cloudformation:TagResource")));
+    }
+
+    /**
+     * The tags a CreateTable sends need {@code dynamodb:TagResource} on the table, as a direct CreateTable's do, and
+     * CreateTable itself is checked with them beside its DynamoDB condition keys; without tags it needs nothing more.
+     */
+    @Test
+    void tagsACreateTableSendsNeedTagResource() throws Exception {
+        String table = "arn:aws:dynamodb:eu-west-1:" + ACCOUNT + ":table/orders";
+        List<Permission> permissions = TaskPermissions.of(integration("aws-sdk:dynamodb:createTable"),
+                json("{\"TableName\":\"orders\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}"),
+                machine("aws")).orElseThrow().permissions();
+
+        assertEquals(2, permissions.size(), permissions.toString());
+        assertEquals("dynamodb:CreateTable", permissions.getFirst().action());
+        assertEquals(table, permissions.getFirst().resourceArn());
+        assertTrue(permissions.getFirst().conditionKeys().entrySet().containsAll(TAGGED.entrySet()),
+                permissions.toString());
+        assertEquals(new Permission("dynamodb:TagResource", table, TAGGED), permissions.getLast());
+
+        assertEquals(List.of("dynamodb:CreateTable"), TaskPermissions.of(integration("aws-sdk:dynamodb:createTable"),
+                        json("{\"TableName\":\"orders\"}"), machine("aws")).orElseThrow().permissions().stream()
+                .map(Permission::action).toList());
+    }
+
     /** IAM's role {@code service}, under a path, and the profile holding {@code cluster}; ECS's roles of {@code orders}. */
     private static TaskPermissions.RequestLookups roles() {
         IamService iam = mock(IamService.class);
@@ -842,8 +1042,8 @@ class TaskPermissionsTest {
         when(iam.findInstanceProfile(ACCOUNT, "cluster-profile")).thenReturn(Optional.of(profile));
         PassedRoleLookup taskDefinitions = new PassedRoleLookup() {
             @Override
-            public List<String> taskDefinitionRoles(String reference, String region) {
-                return "orders".equals(reference) && "eu-west-1".equals(region)
+            public List<String> taskDefinitionRoles(String kind, String reference, String region) {
+                return "task-definition".equals(kind) && "orders".equals(reference) && "eu-west-1".equals(region)
                         ? List.of(TASK_ROLE, EXECUTION_ROLE) : List.of();
             }
         };

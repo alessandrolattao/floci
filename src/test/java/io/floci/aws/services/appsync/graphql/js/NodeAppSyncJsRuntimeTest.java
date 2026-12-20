@@ -1,19 +1,19 @@
 package io.floci.aws.services.appsync.graphql.js;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.model.Container;
 import com.sun.net.httpserver.HttpServer;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.Digests;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.docker.ContainerBuilder;
-import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.EndpointInfo;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.testing.ParallelLocks;
+import io.floci.core.docker.ContainerDetector;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -105,7 +105,7 @@ class NodeAppSyncJsRuntimeTest {
                 Optional.of("http://127.0.0.1:" + server.getAddress().getPort()));
 
         runtime = new NodeAppSyncJsRuntime(containerBuilder, lifecycleManager, logStreamer,
-                containerDetector, config, mock(RegionResolver.class), new ObjectMapper());
+                containerDetector, config, mock(RegionResolver.class), JacksonConfig.jsonMapper());
     }
 
     @AfterEach

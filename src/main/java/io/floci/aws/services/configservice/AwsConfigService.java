@@ -1,11 +1,10 @@
 package io.floci.aws.services.configservice;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.storage.StorageBackedMap;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.configservice.model.AccountAggregationSource;
 import io.floci.aws.services.configservice.model.AggregationAuthorization;
 import io.floci.aws.services.configservice.model.Compliance;
 import io.floci.aws.services.configservice.model.ComplianceByConfigRule;
@@ -16,6 +15,7 @@ import io.floci.aws.services.configservice.model.ComplianceSummaryByResourceType
 import io.floci.aws.services.configservice.model.ConfigEvaluation;
 import io.floci.aws.services.configservice.model.ConfigRule;
 import io.floci.aws.services.configservice.model.ConfigRuleEvaluationStatus;
+import io.floci.aws.services.configservice.model.ConfigurationAggregator;
 import io.floci.aws.services.configservice.model.ConfigurationRecorder;
 import io.floci.aws.services.configservice.model.ConfigurationRecorderStatus;
 import io.floci.aws.services.configservice.model.ConformancePack;
@@ -25,15 +25,23 @@ import io.floci.aws.services.configservice.model.EvaluationModeConfiguration;
 import io.floci.aws.services.configservice.model.EvaluationResult;
 import io.floci.aws.services.configservice.model.EvaluationResultIdentifier;
 import io.floci.aws.services.configservice.model.EvaluationResultQualifier;
+import io.floci.aws.services.configservice.model.OrganizationAggregationSource;
+import io.floci.aws.services.configservice.model.OrganizationConfigRule;
+import io.floci.aws.services.configservice.model.OrganizationConfigRuleStatus;
 import io.floci.aws.services.configservice.model.RetentionConfiguration;
+import io.floci.core.storage.StorageBackedMap;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -43,12 +51,16 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @ApplicationScoped
 public class AwsConfigService {
 
-    private static final String NO_SUCH_CONFIG_RULE_MESSAGE =
-            "The ConfigRule provided in the request is invalid. Please check the configRule name.";
+    private static final String NO_SUCH_CONFIG_RULES_MESSAGE =
+            "One or more ConfigRules provided in the request are invalid. Please check the configRule names.";
+    private static final String NO_SUCH_RECORDER_BY_NAME_MESSAGE =
+            "The name of the configuration recorder you entered cannot be found. "
+                    + "Verify the configuration recorder name, and try again.";
     private static final String INVALID_NEXT_TOKEN_MESSAGE =
             "The specified next token is not valid. Specify the nextToken string that was returned "
                     + "in the previous response to get the next page of results.";
@@ -62,8 +74,12 @@ public class AwsConfigService {
     private Map<String, Map<String, ConfigRule>> configRules = new ConcurrentHashMap<>();
     // region -> packName -> pack (nested)
     private Map<String, Map<String, ConformancePack>> conformancePacks = new ConcurrentHashMap<>();
+    // region -> ruleName -> organization config rule (nested)
+    private Map<String, Map<String, OrganizationConfigRule>> organizationConfigRules = new ConcurrentHashMap<>();
     // region -> authorizationKey("accountId|region") -> authorization (nested)
     private Map<String, Map<String, AggregationAuthorization>> aggregationAuthorizations = new ConcurrentHashMap<>();
+    // account|region -> aggregatorName -> aggregator (nested)
+    private Map<String, Map<String, ConfigurationAggregator>> configurationAggregators = new ConcurrentHashMap<>();
     // region -> ruleName -> resourceKey("Type|Id") -> evaluation (doubly nested)
     private Map<String, Map<String, Map<String, ConfigEvaluation>>> evaluations = new ConcurrentHashMap<>();
 
@@ -107,8 +123,12 @@ public class AwsConfigService {
                 new TypeReference<Map<String, Map<String, ConfigRule>>>() {});
         this.conformancePacks = storageBacked("config-conformance-packs.json",
                 new TypeReference<Map<String, Map<String, ConformancePack>>>() {});
+        this.organizationConfigRules = storageBacked("config-organization-rules.json",
+                new TypeReference<Map<String, Map<String, OrganizationConfigRule>>>() {});
         this.aggregationAuthorizations = storageBacked("config-aggregation-authorizations.json",
                 new TypeReference<Map<String, Map<String, AggregationAuthorization>>>() {});
+        this.configurationAggregators = storageBacked("config-aggregators.json",
+                new TypeReference<Map<String, Map<String, ConfigurationAggregator>>>() {});
         this.evaluations = storageBacked("config-evaluations.json",
                 new TypeReference<Map<String, Map<String, Map<String, ConfigEvaluation>>>>() {});
         this.configurationRecorders = storageBacked("config-recorders.json",
@@ -127,7 +147,9 @@ public class AwsConfigService {
                 new TypeReference<Map<String, Map<String, String>>>() {});
         normalizeRegionMaps(configRules);
         normalizeRegionMaps(conformancePacks);
+        normalizeRegionMaps(organizationConfigRules);
         normalizeRegionMaps(aggregationAuthorizations);
+        normalizeRegionMaps(configurationAggregators);
         normalizeRegionMaps(tags);
         normalizeEvaluationMaps();
     }
@@ -247,15 +269,21 @@ public class AwsConfigService {
         return rule;
     }
 
+    private static AwsException noSuchConfigRule(String ruleName) {
+        return new AwsException("NoSuchConfigRuleException",
+                "The ConfigRule '" + ruleName + "' provided in the request is invalid. "
+                        + "Please check the configRule name.", 400);
+    }
+
     public void deleteConfigRule(String region, String ruleName) {
         if (isBlank(ruleName)) {
-            throw new AwsException("NoSuchConfigRuleException", NO_SUCH_CONFIG_RULE_MESSAGE, 400);
+            throw noSuchConfigRule(ruleName);
         }
         synchronized (lockFor(ruleKey(region, ruleName))) {
             Map<String, ConfigRule> store = rulesFor(region);
             ConfigRule removed = store.remove(ruleName);
             if (removed == null) {
-                throw new AwsException("NoSuchConfigRuleException", NO_SUCH_CONFIG_RULE_MESSAGE, 400);
+                throw noSuchConfigRule(ruleName);
             }
             persistRegion(configRules, region);
             tags.remove(removed.configRuleArn());
@@ -269,6 +297,11 @@ public class AwsConfigService {
     }
 
     public List<ConfigRule> describeConfigRules(String region, List<String> ruleNames) {
+        return describeConfigRules(region, ruleNames, false);
+    }
+
+    /** {@code namedNotFound}: a missing rule is reported by name (evaluation status) rather than as "one or more". */
+    private List<ConfigRule> describeConfigRules(String region, List<String> ruleNames, boolean namedNotFound) {
         Map<String, ConfigRule> store = rulesFor(region);
         List<ConfigRule> result = new ArrayList<>();
         if (ruleNames == null || ruleNames.isEmpty()) {
@@ -277,7 +310,8 @@ public class AwsConfigService {
             for (String name : ruleNames) {
                 ConfigRule rule = store.get(name);
                 if (rule == null) {
-                    throw new AwsException("NoSuchConfigRuleException", NO_SUCH_CONFIG_RULE_MESSAGE, 400);
+                    throw namedNotFound ? noSuchConfigRule(name)
+                            : new AwsException("NoSuchConfigRuleException", NO_SUCH_CONFIG_RULES_MESSAGE, 400);
                 }
                 result.add(rule);
             }
@@ -293,7 +327,7 @@ public class AwsConfigService {
     public Paged<ConfigRuleEvaluationStatus> describeConfigRuleEvaluationStatus(String region,
             List<String> ruleNames, Integer limit, String nextToken) {
         List<ConfigRuleEvaluationStatus> statuses = new ArrayList<>();
-        for (ConfigRule rule : describeConfigRules(region, ruleNames)) {
+        for (ConfigRule rule : describeConfigRules(region, ruleNames, true)) {
             String key = ruleKey(region, rule.configRuleName());
             Map<String, ConfigEvaluation> ruleEvaluations =
                     evaluationsFor(region).getOrDefault(rule.configRuleName(), Map.of());
@@ -315,7 +349,7 @@ public class AwsConfigService {
         Map<String, ConfigRule> store = rulesFor(region);
         for (String name : ruleNames) {
             if (!store.containsKey(name)) {
-                throw new AwsException("NoSuchConfigRuleException", NO_SUCH_CONFIG_RULE_MESSAGE, 400);
+                throw noSuchConfigRule(name);
             }
         }
         for (String name : ruleNames) {
@@ -338,7 +372,9 @@ public class AwsConfigService {
         int separator = resultToken.indexOf(':');
         String ruleName = separator > 0 ? resultToken.substring(0, separator) : resultToken;
         synchronized (lockFor(ruleKey(region, ruleName))) {
-            requireRule(region, ruleName);
+            if (isBlank(ruleName) || !rulesFor(region).containsKey(ruleName)) {
+                throw new AwsException("InvalidResultTokenException", "Result Token provided is invalid", 400);
+            }
             storeEvaluations(region, ruleName, newEvaluations);
         }
     }
@@ -346,7 +382,13 @@ public class AwsConfigService {
     public void putExternalEvaluation(String region, String ruleName, ConfigEvaluation evaluation) {
         validateEvaluation(evaluation);
         synchronized (lockFor(ruleKey(region, ruleName))) {
-            requireRule(region, ruleName);
+            ConfigRule rule = requireRule(region, ruleName);
+            if (rule.source() == null || !"AWS".equals(rule.source().owner())
+                    || !"AWS_CONFIG_PROCESS_CHECK".equals(rule.source().sourceIdentifier())) {
+                throw new AwsException("InvalidParameterValueException",
+                        "This API can only be applied to rules with sourceIdentifier as "
+                                + "AWS_CONFIG_PROCESS_CHECK.", 400);
+            }
             storeEvaluations(region, ruleName, List.of(evaluation));
         }
     }
@@ -589,7 +631,7 @@ public class AwsConfigService {
     private ConfigRule requireRule(String region, String ruleName) {
         ConfigRule rule = isBlank(ruleName) ? null : rulesFor(region).get(ruleName);
         if (rule == null) {
-            throw new AwsException("NoSuchConfigRuleException", NO_SUCH_CONFIG_RULE_MESSAGE, 400);
+            throw noSuchConfigRule(ruleName);
         }
         return rule;
     }
@@ -630,7 +672,7 @@ public class AwsConfigService {
         if (recorder == null) {
             if (names != null && !names.isEmpty()) {
                 throw new AwsException("NoSuchConfigurationRecorderException",
-                        "Cannot find configuration recorder with the specified name.", 400);
+                        NO_SUCH_RECORDER_BY_NAME_MESSAGE, 400);
             }
             return Collections.emptyList();
         }
@@ -638,7 +680,7 @@ public class AwsConfigService {
             for (String name : names) {
                 if (!name.equals(recorder.name())) {
                     throw new AwsException("NoSuchConfigurationRecorderException",
-                            "Cannot find configuration recorder with the specified name.", 400);
+                            NO_SUCH_RECORDER_BY_NAME_MESSAGE, 400);
                 }
             }
         }
@@ -664,7 +706,7 @@ public class AwsConfigService {
             ConfigurationRecorder recorder = configurationRecorders.get(region);
             if (recorder == null || !recorder.name().equals(name)) {
                 throw new AwsException("NoSuchConfigurationRecorderException",
-                        "Cannot find configuration recorder with the specified name.", 400);
+                        NO_SUCH_RECORDER_BY_NAME_MESSAGE, 400);
             }
             configurationRecorders.remove(region);
             tags.remove(recorder.arn());
@@ -683,7 +725,7 @@ public class AwsConfigService {
             ConfigurationRecorder recorder = configurationRecorders.get(region);
             if (recorder == null || !recorder.name().equals(name)) {
                 throw new AwsException("NoSuchConfigurationRecorderException",
-                        "Cannot find configuration recorder with the specified name.", 400);
+                        NO_SUCH_RECORDER_BY_NAME_MESSAGE, 400);
             }
             if (!deliveryChannels.containsKey(region)) {
                 throw new AwsException("NoAvailableDeliveryChannelException",
@@ -698,7 +740,7 @@ public class AwsConfigService {
         ConfigurationRecorder recorder = configurationRecorders.get(region);
         if (recorder == null || !recorder.name().equals(name)) {
             throw new AwsException("NoSuchConfigurationRecorderException",
-                    "Cannot find configuration recorder with the specified name.", 400);
+                    NO_SUCH_RECORDER_BY_NAME_MESSAGE, 400);
         }
         recorderRunning.put(runtimeKey(region), false);
         recorderLastStopTime.put(runtimeKey(region), now());
@@ -712,7 +754,7 @@ public class AwsConfigService {
         if (recorder == null) {
             if (names != null && !names.isEmpty()) {
                 throw new AwsException("NoSuchConfigurationRecorderException",
-                        "Cannot find configuration recorder with the specified name.", 400);
+                        NO_SUCH_RECORDER_BY_NAME_MESSAGE, 400);
             }
             return Collections.emptyList();
         }
@@ -720,7 +762,7 @@ public class AwsConfigService {
             for (String name : names) {
                 if (!name.equals(recorder.name())) {
                     throw new AwsException("NoSuchConfigurationRecorderException",
-                            "Cannot find configuration recorder with the specified name.", 400);
+                            NO_SUCH_RECORDER_BY_NAME_MESSAGE, 400);
                 }
             }
         }
@@ -739,7 +781,7 @@ public class AwsConfigService {
     public void putDeliveryChannel(String region, DeliveryChannel channel) {
         if (!configurationRecorders.containsKey(region)) {
             throw new AwsException("NoAvailableConfigurationRecorderException",
-                    "There are no configuration recorders available to provide the resource count.", 400);
+                    "Configuration recorder is not available to put delivery channel.", 400);
         }
         String name = (channel.name() == null || channel.name().isEmpty()) ? "default" : channel.name();
         DeliveryChannel stored = new DeliveryChannel(name, channel.s3BucketName(), channel.s3KeyPrefix(),
@@ -781,6 +823,11 @@ public class AwsConfigService {
 
     // --- Retention Configuration ---
 
+    private static AwsException noSuchRetentionConfiguration(String name) {
+        return new AwsException("NoSuchRetentionConfigurationException",
+                "Cannot find retention configuration with specified name '" + name + "'.", 400);
+    }
+
     public RetentionConfiguration putRetentionConfiguration(String region, Integer retentionPeriodInDays) {
         RetentionConfiguration configuration = new RetentionConfiguration("default", retentionPeriodInDays);
         retentionConfigurations.put(region, configuration);
@@ -792,8 +839,7 @@ public class AwsConfigService {
         if (names != null && !names.isEmpty()) {
             for (String name : names) {
                 if (configuration == null || !configuration.name().equals(name)) {
-                    throw new AwsException("NoSuchRetentionConfigurationException",
-                            "Cannot find retention configuration with the specified name.", 400);
+                    throw noSuchRetentionConfiguration(name);
                 }
             }
         }
@@ -803,26 +849,36 @@ public class AwsConfigService {
     public void deleteRetentionConfiguration(String region, String name) {
         RetentionConfiguration configuration = retentionConfigurations.get(region);
         if (configuration == null || !configuration.name().equals(name)) {
-            throw new AwsException("NoSuchRetentionConfigurationException",
-                    "Cannot find retention configuration with the specified name.", 400);
+            throw noSuchRetentionConfiguration(name);
         }
         retentionConfigurations.remove(region);
     }
 
     // --- Conformance Packs ---
 
+    public ConformancePack putConformancePack(String region, String packName,
+                                              String templateS3Uri, String templateBody) {
+        return putConformancePack(region,
+                new ConformancePack(packName, null, null, templateS3Uri, templateBody, null, null, null), null);
+    }
+
     /** Put on an existing pack is a get-then-put, so it runs under the lock delete takes. Unlocked,
      *  a delete landing between the get and the put would remove the pack and its tags, and the
      *  put would then re-insert it under its old ARN: a successful delete, a pack that survives,
-     *  and tags silently gone. */
-    public ConformancePack putConformancePack(String region, String packName,
-                                              String templateS3Uri, String templateBody) {
+     *  and tags silently gone. An update replaces the members the pack was put with, and request
+     *  tags are applied at creation only: the PutConformancePack reference says a later Put with
+     *  different Tags leaves them unchanged. */
+    public ConformancePack putConformancePack(String region, ConformancePack requested,
+                                              List<Map<String, String>> tagList) {
+        String packName = requested.conformancePackName();
         synchronized (lockFor(conformancePackLockKey(region, packName))) {
             Map<String, ConformancePack> store = packsFor(region);
             ConformancePack existing = store.get(packName);
             if (existing != null) {
                 ConformancePack updated = new ConformancePack(existing.conformancePackName(),
-                        existing.conformancePackArn(), existing.conformancePackId(), templateS3Uri, templateBody);
+                        existing.conformancePackArn(), existing.conformancePackId(), requested.templateS3Uri(),
+                        requested.templateBody(), requested.deliveryS3Bucket(), requested.deliveryS3KeyPrefix(),
+                        requested.conformancePackInputParameters());
                 store.put(packName, updated);
                 persistRegion(conformancePacks, region);
                 return updated;
@@ -830,7 +886,14 @@ public class AwsConfigService {
             String packId = "conformance-pack-" + shortId();
             String packArn = AwsArnUtils.Arn.of("config", region, regionResolver.getAccountId(),
                     "conformance-pack/" + packName + "/" + packId).toString();
-            ConformancePack pack = new ConformancePack(packName, packArn, packId, templateS3Uri, templateBody);
+            ConformancePack pack = new ConformancePack(packName, packArn, packId, requested.templateS3Uri(),
+                    requested.templateBody(), requested.deliveryS3Bucket(), requested.deliveryS3KeyPrefix(),
+                    requested.conformancePackInputParameters());
+            // Tags before the pack, as storeConfigRule does: a retry after a failed tag write finds
+            // no pack and creates both.
+            if (tagList != null && !tagList.isEmpty()) {
+                applyTags(packArn, tagList);
+            }
             store.put(packName, pack);
             persistRegion(conformancePacks, region);
             return pack;
@@ -890,6 +953,131 @@ public class AwsConfigService {
                     now()));
         }
         return paginate(result, limit, nextToken, 20);
+    }
+
+    // --- Organization Config Rules ---
+
+    /** Put is an upsert keyed by name; an update keeps the rule's ARN.
+     *
+     *  <p>Lenient by design: real AWS requires the caller to be the management (or delegated
+     *  administrator) account of an Organizations organization with all features enabled. Floci
+     *  does not consult Organizations, so the rule is stored in any account and deploys nothing. */
+    public OrganizationConfigRule putOrganizationConfigRule(String region, String ruleName,
+            JsonNode managedMetadata, JsonNode customMetadata, JsonNode customPolicyMetadata,
+            List<String> excludedAccounts, List<Map<String, String>> tagList) {
+        if (isBlank(ruleName)) {
+            throw new AwsException("InvalidParameterValueException",
+                    "OrganizationConfigRuleName must be specified.", 400);
+        }
+        long metadataBlocks = Stream.of(managedMetadata, customMetadata, customPolicyMetadata)
+                .filter(n -> n != null && !n.isNull()).count();
+        if (metadataBlocks != 1) {
+            throw new AwsException("InvalidParameterValueException",
+                    "Exactly one of OrganizationManagedRuleMetadata, OrganizationCustomRuleMetadata or "
+                            + "OrganizationCustomPolicyRuleMetadata must be specified.", 400);
+        }
+        // One lock for the read of the existing rule, the ARN choice, the write and the delete, as
+        // for conformance packs: unlocked, two first puts could return different ARNs and a put
+        // racing a delete could restore the rule under its old ARN with its tags gone.
+        synchronized (lockFor(organizationRuleLockKey(region, ruleName))) {
+            Map<String, OrganizationConfigRule> store = organizationRulesFor(region);
+            OrganizationConfigRule existing = store.get(ruleName);
+            String ruleArn = existing != null ? existing.organizationConfigRuleArn()
+                    : AwsArnUtils.Arn.of("config", region, regionResolver.getAccountId(),
+                            "organization-config-rule/" + ruleName + "-" + shortId()).toString();
+            OrganizationConfigRule rule = new OrganizationConfigRule(ruleName, ruleArn,
+                    nullIfJsonNull(managedMetadata), nullIfJsonNull(customMetadata),
+                    withoutPolicyText(customPolicyMetadata), excludedAccounts, now(), existing != null);
+            // Request tags are applied at creation only, before the rule, as for conformance packs.
+            if (existing == null && tagList != null && !tagList.isEmpty()) {
+                applyTags(ruleArn, tagList);
+            }
+            store.put(ruleName, rule);
+            persistRegion(organizationConfigRules, region);
+            return rule;
+        }
+    }
+
+    private static String organizationRuleLockKey(String region, String ruleName) {
+        return "organization-config-rule|" + region + "|" + ruleName;
+    }
+
+    /** The rule's tags go with it, so a later rule of the same name starts untagged. */
+    public void deleteOrganizationConfigRule(String region, String ruleName) {
+        synchronized (lockFor(organizationRuleLockKey(region, ruleName))) {
+            OrganizationConfigRule removed = organizationRulesFor(region).remove(ruleName);
+            if (removed == null) {
+                throw noSuchOrganizationConfigRule(ruleName);
+            }
+            persistRegion(organizationConfigRules, region);
+            tags.remove(removed.organizationConfigRuleArn());
+        }
+    }
+
+    public List<OrganizationConfigRule> describeOrganizationConfigRules(String region, List<String> names) {
+        return storedOrganizationConfigRules(region, names).stream().map(OrganizationConfigRule::withoutUpdated).toList();
+    }
+
+    private List<OrganizationConfigRule> storedOrganizationConfigRules(String region, List<String> names) {
+        Map<String, OrganizationConfigRule> store = organizationRulesFor(region);
+        List<OrganizationConfigRule> result = new ArrayList<>();
+        if (names == null || names.isEmpty()) {
+            result.addAll(store.values());
+        } else {
+            for (String name : names) {
+                OrganizationConfigRule rule = store.get(name);
+                if (rule == null) {
+                    throw noSuchOrganizationConfigRule(name);
+                }
+                result.add(rule);
+            }
+        }
+        result.sort(Comparator.comparing(OrganizationConfigRule::organizationConfigRuleName));
+        return result;
+    }
+
+    public Paged<OrganizationConfigRule> describeOrganizationConfigRulesPaged(String region, List<String> names,
+            Integer limit, String nextToken) {
+        return paginateUnlessNamed(describeOrganizationConfigRules(region, names), names, limit, nextToken);
+    }
+
+    /** The model documents Limit and NextToken as applying only when every organization rule is
+     *  requested: naming rules returns all of them in one page. */
+    private <T> Paged<T> paginateUnlessNamed(List<T> items, List<String> names, Integer limit, String nextToken) {
+        return names != null && !names.isEmpty() ? new Paged<>(items, null) : paginate(items, limit, nextToken, 100);
+    }
+
+    /** Nothing is deployed to member accounts, so a stored rule reports CREATE_SUCCESSFUL, or
+     *  UPDATE_SUCCESSFUL once a later put has replaced it. */
+    public Paged<OrganizationConfigRuleStatus> describeOrganizationConfigRuleStatuses(String region,
+            List<String> names, Integer limit, String nextToken) {
+        List<OrganizationConfigRuleStatus> result = new ArrayList<>();
+        for (OrganizationConfigRule rule : storedOrganizationConfigRules(region, names)) {
+            result.add(new OrganizationConfigRuleStatus(rule.organizationConfigRuleName(),
+                    Boolean.TRUE.equals(rule.updated()) ? "UPDATE_SUCCESSFUL" : "CREATE_SUCCESSFUL",
+                    rule.lastUpdateTime()));
+        }
+        return paginateUnlessNamed(result, names, limit, nextToken);
+    }
+
+    private static AwsException noSuchOrganizationConfigRule(String ruleName) {
+        return new AwsException("NoSuchOrganizationConfigRuleException",
+                "Organization config rule '" + ruleName + "' does not exist.", 400);
+    }
+
+    private static JsonNode nullIfJsonNull(JsonNode node) {
+        return node == null || node.isNull() ? null : node;
+    }
+
+    /** DescribeOrganizationConfigRules returns the custom policy metadata without PolicyText
+     *  (shape OrganizationCustomPolicyRuleMetadataNoPolicy), so it is not stored. */
+    private static JsonNode withoutPolicyText(JsonNode node) {
+        if (!(nullIfJsonNull(node) instanceof ObjectNode obj)) {
+            return nullIfJsonNull(node);
+        }
+        ObjectNode copy = obj.deepCopy();
+        copy.remove("PolicyText");
+        return copy;
     }
 
     // --- Aggregation Authorizations ---
@@ -969,6 +1157,117 @@ public class AwsConfigService {
         }
     }
 
+    // --- Configuration Aggregators ---
+
+    /** Put is an upsert: a second Put with the same name keeps the ARN and CreationTime and moves
+     *  LastUpdatedTime. Tags apply at creation only, like the other taggable Config resources.
+     *  ConfigRequestShapes has checked the model's name, account id and RoleArn constraints; what is
+     *  left is the source rules, in the order the reference checks them: exactly one source kind, then
+     *  each source's region selection, then AggregatorFilters (stored and echoed as given, only
+     *  checked for carrying ResourceType or ServicePrincipal). */
+    public ConfigurationAggregator putConfigurationAggregator(String region, String name,
+            List<AccountAggregationSource> accountSources, OrganizationAggregationSource orgSource,
+            List<Map<String, String>> tagList, JsonNode filters) {
+        boolean hasAccounts = accountSources != null && !accountSources.isEmpty();
+        if (hasAccounts && orgSource != null) {
+            throw invalidAggregator("The configuration aggregator cannot be created because your request "
+                    + "contains both the AccountAggregationSource and the OrganizationAggregationSource. "
+                    + "Include only one aggregation source and try again.");
+        }
+        if (!hasAccounts && orgSource == null) {
+            throw invalidAggregator("The configuration aggregator cannot be created because your request "
+                    + "is missing both the AccountAggregationSource and the OrganizationAggregationSource. "
+                    + "Include one aggregation source and try again.");
+        }
+        if (hasAccounts) {
+            accountSources.forEach(s -> checkAggregatedRegions(s.allAwsRegions(), s.awsRegions()));
+        } else {
+            checkAggregatedRegions(orgSource.allAwsRegions(), orgSource.awsRegions());
+        }
+        if (filters != null && !filters.hasNonNull("ResourceType") && !filters.hasNonNull("ServicePrincipal")) {
+            throw invalidAggregator("AggregatorFilters requires either ResourceType or ServicePrincipal");
+        }
+        synchronized (lockFor(aggregatorLockKey(region, name))) {
+            Map<String, ConfigurationAggregator> store = aggregatorsFor(region);
+            ConfigurationAggregator existing = store.get(name);
+            long now = now();
+            ConfigurationAggregator aggregator = existing != null
+                    ? new ConfigurationAggregator(name, existing.configurationAggregatorArn(),
+                            hasAccounts ? accountSources : null, orgSource, existing.creationTime(), now, filters)
+                    : new ConfigurationAggregator(name,
+                            AwsArnUtils.Arn.of("config", region, regionResolver.getAccountId(),
+                                    "config-aggregator/config-aggregator-" + shortId()).toString(),
+                            hasAccounts ? accountSources : null, orgSource, now, now, filters);
+            if (existing == null && tagList != null && !tagList.isEmpty()) {
+                applyTags(aggregator.configurationAggregatorArn(), tagList);
+            }
+            store.put(name, aggregator);
+            persistRegion(configurationAggregators, runtimeKey(region));
+            return aggregator;
+        }
+    }
+
+    public Paged<ConfigurationAggregator> describeConfigurationAggregators(String region, List<String> names,
+            Integer limit, String nextToken) {
+        Map<String, ConfigurationAggregator> store = aggregatorsFor(region);
+        List<ConfigurationAggregator> result = new ArrayList<>();
+        if (names == null || names.isEmpty()) {
+            result.addAll(store.values());
+        } else {
+            for (String name : names) {
+                ConfigurationAggregator aggregator = store.get(name);
+                if (aggregator == null) {
+                    throw noSuchAggregator(name);
+                }
+                result.add(aggregator);
+            }
+        }
+        result.sort(Comparator.comparing(ConfigurationAggregator::configurationAggregatorName));
+        return paginate(result, limit, nextToken, 100);
+    }
+
+    private static void checkAggregatedRegions(Boolean allAwsRegions, List<String> awsRegions) {
+        boolean all = Boolean.TRUE.equals(allAwsRegions);
+        boolean listed = awsRegions != null && !awsRegions.isEmpty();
+        if (all && listed) {
+            throw invalidAggregator("Your configuration aggregator contains a list of regions and also "
+                    + "specifies the use of all regions. You must choose one of these options.");
+        }
+        if (!all && !listed) {
+            throw invalidAggregator("Your request does not specify any regions. Select AWS Config-supported "
+                    + "regions and try again.");
+        }
+    }
+
+    private static AwsException invalidAggregator(String message) {
+        return new AwsException("InvalidParameterValueException", message, 400);
+    }
+
+    public void deleteConfigurationAggregator(String region, String name) {
+        synchronized (lockFor(aggregatorLockKey(region, name))) {
+            ConfigurationAggregator removed = aggregatorsFor(region).remove(name);
+            if (removed == null) {
+                throw noSuchAggregator(name);
+            }
+            persistRegion(configurationAggregators, runtimeKey(region));
+            tags.remove(removed.configurationAggregatorArn());
+        }
+    }
+
+    private static AwsException noSuchAggregator(String name) {
+        return new AwsException("NoSuchConfigurationAggregatorException",
+                "The configuration aggregator does not exist. Check the configuration aggregator name and try again.",
+                400);
+    }
+
+    private Map<String, ConfigurationAggregator> aggregatorsFor(String region) {
+        return configurationAggregators.computeIfAbsent(runtimeKey(region), r -> new ConcurrentHashMap<>());
+    }
+
+    private String aggregatorLockKey(String region, String name) {
+        return "config-aggregator|" + runtimeKey(region) + "|" + name;
+    }
+
     // --- Tagging ---
 
     /** TagResource, UntagResource and ListTagsForResource each model ResourceNotFoundException.
@@ -1003,6 +1302,13 @@ public class AwsConfigService {
                 .collect(Collectors.toList()));
     }
 
+    /** The Regions this service keeps rule, pack or authorization state for, and the locks it keeps; tests read this to
+     *  see that a read of a resource it does not hold ({@link #heldTags}) leaves neither behind. */
+    String heldState() {
+        return configRules.keySet() + " " + conformancePacks.keySet() + " " + aggregationAuthorizations.keySet()
+                + " " + ruleLocks.size();
+    }
+
     /** Tags as stored, with no existence check. Callers that already hold the resource's lock
      *  (creation tags on Put) write through {@link #applyTags}; tests read through this to see
      *  whether a delete reached the tags, which the API itself can no longer observe. */
@@ -1016,6 +1322,68 @@ public class AwsConfigService {
             tagMap.put(t.get("Key"), t.get("Value"));
         }
         tags.put(arn, tagMap); // write back the in-place inner-map mutation
+    }
+
+    /**
+     * The tags of the rule, conformance pack, aggregation authorization or configuration recorder the ARN names, by
+     * key, the kinds whose resource this service holds and checks before it tags one; empty for any other kind, whose
+     * tags {@code TagResource} keeps without a resource behind them, and for a resource this service does not hold. The
+     * resource is found without creating any Region's state, and its lock, the one its tag changes hold, is taken only
+     * once it is found, so an ARN of any Region leaves nothing behind and a concurrent change is seen whole.
+     */
+    public Map<String, String> heldTags(String region, String arn) {
+        String resource = AwsArnUtils.resourceIfArnFor(arn, "config").orElse("");
+        String[] parts = resource.split("/", -1);
+        String lockKey = switch (parts[0]) {
+            case "config-rule" -> {
+                Map<String, ConfigRule> rules = configRules.get(region);
+                yield rules == null ? null : rules.values().stream()
+                        .filter(rule -> arn.equals(rule.configRuleArn()))
+                        .map(rule -> ruleKey(region, rule.configRuleName()))
+                        .findFirst().orElse(null);
+            }
+            case "conformance-pack" -> {
+                Map<String, ConformancePack> packs = conformancePacks.get(region);
+                String packName = parts.length > 1 ? parts[1] : "";
+                ConformancePack pack = packs == null ? null : packs.get(packName);
+                yield pack != null && arn.equals(pack.conformancePackArn())
+                        ? conformancePackLockKey(region, packName) : null;
+            }
+            case "organization-config-rule" -> {
+                Map<String, OrganizationConfigRule> rules = organizationConfigRules.get(region);
+                yield rules == null ? null : rules.values().stream()
+                        .filter(rule -> arn.equals(rule.organizationConfigRuleArn()))
+                        .map(rule -> organizationRuleLockKey(region, rule.organizationConfigRuleName()))
+                        .findFirst().orElse(null);
+            }
+            case "aggregation-authorization" -> {
+                Map<String, AggregationAuthorization> authorizations = aggregationAuthorizations.get(region);
+                String authorizedAccountId = parts.length == 3 ? parts[1] : "";
+                String authorizedAwsRegion = parts.length == 3 ? parts[2] : "";
+                AggregationAuthorization authorization = authorizations == null ? null
+                        : authorizations.get(authorizationKey(authorizedAccountId, authorizedAwsRegion));
+                yield authorization != null && arn.equals(authorization.aggregationAuthorizationArn())
+                        ? authorizationLockKey(region, authorizedAccountId, authorizedAwsRegion) : null;
+            }
+            case "configuration-recorder" -> {
+                ConfigurationRecorder recorder = configurationRecorders.get(region);
+                yield recorder != null && arn.equals(recorder.arn()) ? recorderLockKey(region) : null;
+            }
+            case "config-aggregator" -> {
+                Map<String, ConfigurationAggregator> aggregators = configurationAggregators.get(runtimeKey(region));
+                yield aggregators == null ? null : aggregators.values().stream()
+                        .filter(a -> arn.equals(a.configurationAggregatorArn()))
+                        .map(a -> aggregatorLockKey(region, a.configurationAggregatorName()))
+                        .findFirst().orElse(null);
+            }
+            default -> null;
+        };
+        if (lockKey == null) {
+            return Map.of();
+        }
+        synchronized (lockFor(lockKey)) {
+            return new LinkedHashMap<>(tags.getOrDefault(arn, Map.of()));
+        }
     }
 
     private <T> T onTaggableResource(String region, String arn, Supplier<T> action) {
@@ -1032,6 +1400,18 @@ public class AwsConfigService {
                     return pack != null && arn.equals(pack.conformancePackArn());
                 };
             }
+            case "organization-config-rule" -> {
+                // The ARN carries the name and an id, so the name is found by ARN, as for rules.
+                String ruleName = organizationRulesFor(region).values().stream()
+                        .filter(rule -> arn.equals(rule.organizationConfigRuleArn()))
+                        .map(OrganizationConfigRule::organizationConfigRuleName)
+                        .findFirst().orElse("");
+                lockKey = organizationRuleLockKey(region, ruleName);
+                exists = () -> {
+                    OrganizationConfigRule rule = organizationRulesFor(region).get(ruleName);
+                    return rule != null && arn.equals(rule.organizationConfigRuleArn());
+                };
+            }
             case "aggregation-authorization" -> {
                 String authorizedAccountId = parts.length == 3 ? parts[1] : "";
                 String authorizedAwsRegion = parts.length == 3 ? parts[2] : "";
@@ -1040,6 +1420,18 @@ public class AwsConfigService {
                     AggregationAuthorization authorization = authorizationsFor(region)
                             .get(authorizationKey(authorizedAccountId, authorizedAwsRegion));
                     return authorization != null && arn.equals(authorization.aggregationAuthorizationArn());
+                };
+            }
+            case "config-aggregator" -> {
+                // An aggregator ARN carries its id, not its name, and the lock is keyed by name.
+                String aggregatorName = aggregatorsFor(region).values().stream()
+                        .filter(a -> arn.equals(a.configurationAggregatorArn()))
+                        .map(ConfigurationAggregator::configurationAggregatorName)
+                        .findFirst().orElse("");
+                lockKey = aggregatorLockKey(region, aggregatorName);
+                exists = () -> {
+                    ConfigurationAggregator a = aggregatorsFor(region).get(aggregatorName);
+                    return a != null && arn.equals(a.configurationAggregatorArn());
                 };
             }
             case "config-rule" -> {
@@ -1068,7 +1460,7 @@ public class AwsConfigService {
         synchronized (lockFor(lockKey)) {
             if (!exists.getAsBoolean()) {
                 throw new AwsException("ResourceNotFoundException",
-                        "The resource " + arn + " does not exist.", 400);
+                        "Resource " + arn + " does not exist for account " + regionResolver.getAccountId(), 400);
             }
             return action.get();
         }
@@ -1099,7 +1491,7 @@ public class AwsConfigService {
     }
 
     /**
-     * The ARN the Region's config rule, configuration recorder or conformance pack of the name is stored under, which
+     * The ARN the Region's config rule, configuration recorder, conformance pack or configuration aggregator of the name is stored under, which
      * carries the id the service minted for it; empty for a name it holds none of, any other type, or a recorder saved
      * before recorders had an ARN. Reads the stores without adding a Region to them.
      */
@@ -1111,6 +1503,12 @@ public class AwsConfigService {
                     .filter(recorder -> recorder.name().equals(name)).map(ConfigurationRecorder::arn);
             case "ConformancePack" -> Optional.ofNullable(conformancePacks.getOrDefault(region, Map.of()).get(name))
                     .map(ConformancePack::conformancePackArn);
+            case "OrganizationConfigRule" -> Optional.ofNullable(
+                    organizationConfigRules.getOrDefault(region, Map.of()).get(name))
+                    .map(OrganizationConfigRule::organizationConfigRuleArn);
+            case "ConfigurationAggregator" -> Optional.ofNullable(
+                    configurationAggregators.getOrDefault(runtimeKey(region), Map.of()).get(name))
+                    .map(ConfigurationAggregator::configurationAggregatorArn);
             default -> Optional.empty();
         };
     }
@@ -1123,6 +1521,10 @@ public class AwsConfigService {
 
     private Map<String, ConformancePack> packsFor(String region) {
         return conformancePacks.computeIfAbsent(region, r -> new ConcurrentHashMap<>());
+    }
+
+    private Map<String, OrganizationConfigRule> organizationRulesFor(String region) {
+        return organizationConfigRules.computeIfAbsent(region, r -> new ConcurrentHashMap<>());
     }
 
     private Map<String, AggregationAuthorization> authorizationsFor(String region) {

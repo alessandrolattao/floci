@@ -1,14 +1,13 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.CidrCanonicalizer;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.ec2.Ec2Service;
+import io.floci.aws.services.ec2.SecurityGroupPolicy;
 import io.floci.aws.services.ec2.model.IpPermission;
 import io.floci.aws.services.ec2.model.IpRange;
 import io.floci.aws.services.ec2.model.Ipv6Range;
@@ -18,6 +17,11 @@ import io.floci.aws.services.ec2.model.UserIdGroupPair;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -60,7 +64,7 @@ public class Ec2SecurityGroupCfnProvisioner implements CfnResourceProvisioner {
     static final String TAG_KEYS_ATTR = "__FlociSgTagKeys";
     /** What an update that kept the group changed on it, for {@link #rollbackUpdate} to undo. */
     static final String UPDATE_SNAPSHOT_ATTR = "__FlociSgUpdateSnapshot";
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private final Ec2Service ec2Service;
 
@@ -129,17 +133,18 @@ public class Ec2SecurityGroupCfnProvisioner implements CfnResourceProvisioner {
             if (reused && ctx.isUpdate()) {
                 snapshotInPlace(r, region, groupId, ingress, egress, ownedTags, desiredTags);
             }
-            for (IpPermission perm : ingress.authorize()) {
-                ec2Service.authorizeSecurityGroupIngress(region, groupId, List.of(perm));
-            }
+            // Release obsolete owned rules first, so an in-place replacement also works at the quota.
             for (IpPermission perm : ingress.revoke()) {
                 ec2Service.revokeSecurityGroupIngress(region, groupId, List.of(perm));
             }
-            for (IpPermission perm : egress.authorize()) {
-                ec2Service.authorizeSecurityGroupEgress(region, groupId, List.of(perm));
+            for (IpPermission perm : ingress.authorize()) {
+                ec2Service.authorizeSecurityGroupIngress(region, groupId, List.of(perm));
             }
             for (IpPermission perm : egress.revoke()) {
                 ec2Service.revokeSecurityGroupEgress(region, groupId, List.of(perm));
+            }
+            for (IpPermission perm : egress.authorize()) {
+                ec2Service.authorizeSecurityGroupEgress(region, groupId, List.of(perm));
             }
             Ec2Tags.reconcileOwned(ec2Service, region, groupId, ownedTags, desiredTags);
         });
@@ -151,12 +156,13 @@ public class Ec2SecurityGroupCfnProvisioner implements CfnResourceProvisioner {
     @Override
     public UpdateCleanupResult completeUpdate(StackResource resource) {
         resource.getAttributes().remove(UPDATE_SNAPSHOT_ATTR);
-        return UpdateCleanupResult.notApplicable();
+        return ReplacementCleanup.complete(resource, this::delete);
     }
 
     @Override
     public void clearUpdate(StackResource resource) {
         resource.getAttributes().remove(UPDATE_SNAPSHOT_ATTR);
+        ReplacementCleanup.clear(resource);
     }
 
     /**
@@ -224,7 +230,10 @@ public class Ec2SecurityGroupCfnProvisioner implements CfnResourceProvisioner {
         List<IpPermission> revoke = new ArrayList<>();
         for (IpPermission existingPermission : existing) {
             String key = permissionKey(existingPermission, peerGroupId);
-            if (priorKeys.contains(key) && !declaredKeys.contains(key)) {
+            // Ownership recorded before CIDRs were canonicalised keys the spelling the template used.
+            boolean owned = priorKeys.contains(key)
+                    || priorKeys.contains(permissionKey(existingPermission, peerGroupId, UnaryOperator.identity(), true));
+            if (owned && !declaredKeys.contains(key)) {
                 revoke.add(existingPermission);
             }
         }
@@ -277,8 +286,8 @@ public class Ec2SecurityGroupCfnProvisioner implements CfnResourceProvisioner {
         if (prior == null) {
             return;
         }
-        String region = prior.path("region").asText();
-        String groupId = prior.path("groupId").asText();
+        String region = JsonNodes.asText(prior.path("region"));
+        String groupId = JsonNodes.asText(prior.path("groupId"));
         SecurityGroup current = ec2Service.describeSecurityGroups(region, List.of(groupId), List.of(), Map.of())
                 .getFirst();
         UnaryOperator<String> peerGroupId = peerGroupIdResolver(region, current.getVpcId());
@@ -309,7 +318,7 @@ public class Ec2SecurityGroupCfnProvisioner implements CfnResourceProvisioner {
             for (JsonNode perm : saved) {
                 permissions.add(MAPPER.treeToValue(perm, IpPermission.class));
             }
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Unreadable security group rule in the update snapshot", e);
         }
         return permissions;
@@ -399,13 +408,27 @@ public class Ec2SecurityGroupCfnProvisioner implements CfnResourceProvisioner {
      * are left out: AWS treats a rule differing only by description as the same rule.
      */
     private static String permissionKey(IpPermission p, UnaryOperator<String> peerGroupId) {
+        return permissionKey(p, peerGroupId, CidrCanonicalizer::canonicalOrSelf, false);
+    }
+
+    /**
+     * EC2 stores rule CIDRs canonicalised, so a template's "10.0.0.5/8" has to key the same as the
+     * stored "10.0.0.0/8" or every update re-authorizes it into InvalidPermission.Duplicate.
+     * {@code cidr} maps each CIDR to its keyed spelling; identity reproduces the keys an earlier
+     * Floci recorded, before CIDRs were canonicalised. {@code rawShape} keys the protocol and ports
+     * as the permission spells them, as that Floci did; otherwise they key as EC2 compares them, so
+     * an explicit all-traffic rule with ports 0/0 matches the stored default that has none.
+     */
+    private static String permissionKey(IpPermission p, UnaryOperator<String> peerGroupId,
+                                        UnaryOperator<String> cidr, boolean rawShape) {
         return String.join("|",
-                String.valueOf(p.getIpProtocol()),
-                String.valueOf(p.getFromPort()),
-                String.valueOf(p.getToPort()),
-                p.getIpRanges().stream().map(IpRange::getCidrIp).filter(Objects::nonNull).sorted()
+                rawShape ? p.getIpProtocol() + "|" + p.getFromPort() + "|" + p.getToPort()
+                        : SecurityGroupPolicy.ruleShape(p),
+                p.getIpRanges().stream().map(IpRange::getCidrIp).filter(Objects::nonNull)
+                        .map(cidr).sorted()
                         .collect(Collectors.joining(",")),
-                p.getIpv6Ranges().stream().map(Ipv6Range::getCidrIpv6).filter(Objects::nonNull).sorted()
+                p.getIpv6Ranges().stream().map(Ipv6Range::getCidrIpv6).filter(Objects::nonNull)
+                        .map(cidr).sorted()
                         .collect(Collectors.joining(",")),
                 p.getUserIdGroupPairs().stream()
                         .map(g -> peerIdentity(g, peerGroupId))

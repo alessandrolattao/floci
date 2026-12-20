@@ -1,6 +1,5 @@
 package io.floci.aws.services.memorydb;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -8,7 +7,6 @@ import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.StripedLocks;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.AccountAwareStorageBackend.AccountEntry;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.elasticache.proxy.SigV4Validator;
 import io.floci.aws.services.memorydb.container.MemoryDbContainerHandle;
@@ -21,14 +19,17 @@ import io.floci.aws.services.memorydb.model.Endpoint;
 import io.floci.aws.services.memorydb.model.User;
 import io.floci.aws.services.memorydb.proxy.MemoryDbAuthProxy;
 import io.floci.aws.services.memorydb.proxy.MemoryDbProxyManager;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -708,22 +709,39 @@ public class MemoryDbService {
 
     // ──────────────────────────── Tags ────────────────────────────
 
-    public Map<String, String> listTags(String resourceArn) {
-        return taggedResource(resourceArn).tags();
+    /**
+     * The resource's tags, as a copy taken under the monitor its tag changes hold, so a concurrent change, IAM's read
+     * of them for an {@code aws:ResourceTag} condition included ({@link #storedTags}), sees them whole or not at all.
+     */
+    public synchronized Map<String, String> listTags(String resourceArn) {
+        return new LinkedHashMap<>(taggedResource(resourceArn).tags());
     }
 
-    public Map<String, String> tagResource(String resourceArn, Map<String, String> tags) {
+    /**
+     * The tags of the caller's cluster, user or ACL the ARN names, by key, as {@link #listTags} reads them; empty for
+     * an ARN of another account or Region, or one naming no resource MemoryDB holds.
+     */
+    public synchronized Map<String, String> storedTags(String resourceArn) {
+        try {
+            return new LinkedHashMap<>(taggedResource(resourceArn).tags());
+        } catch (AwsException expected) {
+            // A resource the service does not hold has no stored tags for IAM to read.
+            return Map.of();
+        }
+    }
+
+    public synchronized Map<String, String> tagResource(String resourceArn, Map<String, String> tags) {
         TaggedResource resource = taggedResource(resourceArn);
         resource.tags().putAll(tags);
         resource.save().run();
-        return resource.tags();
+        return new LinkedHashMap<>(resource.tags());
     }
 
-    public Map<String, String> untagResource(String resourceArn, List<String> tagKeys) {
+    public synchronized Map<String, String> untagResource(String resourceArn, List<String> tagKeys) {
         TaggedResource resource = taggedResource(resourceArn);
         tagKeys.forEach(resource.tags()::remove);
         resource.save().run();
-        return resource.tags();
+        return new LinkedHashMap<>(resource.tags());
     }
 
     // ──────────────────────────── Authentication ────────────────────────────
@@ -733,18 +751,18 @@ public class MemoryDbService {
      * username corresponds to the single-argument {@code AUTH <secret>} form and targets
      * the {@code default} user. The user's own auth mode decides how the secret is
      * checked: a password is compared against the user's passwords, an IAM token is
-     * verified as a SigV4 presigned URL.
+     * verified as a SigV4 presigned URL whose signer may connect to the cluster and user.
      */
     public boolean authenticate(String clusterName, String username, String secret) {
         return authenticate(clusterName, username, secret, currentRegion());
     }
 
     public boolean authenticate(String clusterName, String username, String secret, String region) {
-        return authenticate(clusterName, username, secret, region, regionResolver.getAccountId());
+        return authenticate(clusterName, username, secret, region, regionResolver.getAccountId(), null);
     }
 
     private boolean authenticate(String clusterName, String username, String secret, String region,
-                                  String accountId) {
+                                  String accountId, String sourceIp) {
         Cluster cluster = ownedResourceGet(clusters, accountId, clusterName, region).orElse(null);
         if (cluster == null) {
             return false;
@@ -758,7 +776,9 @@ public class MemoryDbService {
             return false;
         }
         return switch (user.getAuthMode()) {
-            case IAM -> sigV4Validator.validate(secret, clusterName, user.getName());
+            // A long-term key signs only for its own account's cluster.
+            case IAM -> sigV4Validator.admits(secret, clusterName, user.getName(), accountId,
+                    connectResources(cluster, user, region, accountId), sourceIp);
             case PASSWORD -> user.getPasswords() != null && user.getPasswords().contains(secret);
             case NO_PASSWORD -> true;
         };
@@ -791,7 +811,12 @@ public class MemoryDbService {
         return new MemoryDbAuthProxy.AuthValidator() {
             @Override
             public boolean authenticate(String username, String secret) {
-                return MemoryDbService.this.authenticate(name, username, secret, region, accountId);
+                return authenticate(username, secret, null);
+            }
+
+            @Override
+            public boolean authenticate(String username, String secret, String sourceIp) {
+                return MemoryDbService.this.authenticate(name, username, secret, region, accountId, sourceIp);
             }
 
             @Override
@@ -1159,6 +1184,23 @@ public class MemoryDbService {
 
     private String buildArn(String region, String resourceType, String name) {
         return regionResolver.buildArn("memorydb", region, resourceType + "/" + name);
+    }
+
+    /**
+     * The resources an IAM authentication token connects to, on each of which its signer needs the connect action:
+     * "The IAM identity needs an associated policy to grant the memorydb:Connect action to the MemoryDB cluster and
+     * MemoryDB user". A cluster or user persisted without its ARN is named by the ARN MemoryDB mints for it in the
+     * cluster's account and {@code region}.
+     */
+    private List<String> connectResources(Cluster cluster, User user, String region, String accountId) {
+        return List.of(storedOrMintedArn(cluster.getArn(), region, accountId, "cluster", cluster.getName()),
+                storedOrMintedArn(user.getArn(), region, accountId, "user", user.getName()));
+    }
+
+    private String storedOrMintedArn(String stored, String region, String accountId, String resourceType,
+                                     String name) {
+        return stored != null && !stored.isBlank()
+                ? stored : regionResolver.buildArn("memorydb", region, accountId, resourceType + "/" + name);
     }
 
     private String resolveEndpointHost() {

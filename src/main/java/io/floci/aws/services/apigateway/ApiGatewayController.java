@@ -1,15 +1,8 @@
 package io.floci.aws.services.apigateway;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.io.JsonStringEncoder;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.dataformat.yaml.YAMLMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
@@ -59,22 +52,28 @@ import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.io.JsonStringEncoder;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
-import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Function;
 
 /**
  * Unified AWS API Gateway management endpoints (v1 REST and v2 HTTP).
  */
 @Path("/")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 @Consumes({MediaType.APPLICATION_JSON, "application/json-patch+json"})
 public class ApiGatewayController {
 
@@ -113,13 +112,6 @@ public class ApiGatewayController {
     private static final TypeReference<Map<String, Object>> JSON_OBJECT = new TypeReference<>() { };
 
     /**
-     * The {@code op} enum, verbatim from the model. Wider than what any one handler implements on
-     * purpose: whether a handler supports {@code move} is its own business, but a value outside the
-     * enum never reaches a handler at all.
-     */
-    private static final Set<String> PATCH_OPS = Set.of("add", "remove", "replace", "move", "copy", "test");
-
-    /**
      * Reads the {@code patchOperations} envelope shared by every PATCH operation. A body that is not
      * JSON, an envelope that is not an array of string-valued operations, and a structured operation
      * value are all client errors; AWS answers BadRequestException for each.
@@ -128,28 +120,29 @@ public class ApiGatewayController {
      * implement, and several skip anything they do not recognise — so without a boundary check an
      * unmodelled {@code op} was answered 200 with the resource silently untouched.
      */
-    private List<Map<String, String>> parsePatchOperations(String body) {
+    private List<Map<String, String>> parsePatchOperations(String body, String inputName) {
         List<Map<String, String>> patchOperations;
         try {
             patchOperations =
                     objectMapper.convertValue(objectMapper.readTree(body).path("patchOperations"), PATCH_OPERATIONS);
-        } catch (IOException | IllegalArgumentException e) {
+        } catch (JacksonException | IllegalArgumentException e) {
             throw new AwsException("BadRequestException", "Invalid patchOperations: " + e.getMessage(), 400);
         }
-        if (patchOperations != null) {
-            for (Map<String, String> operation : patchOperations) {
-                if (operation == null) {
-                    throw new AwsException("BadRequestException", "Invalid patch operation", 400);
-                }
-                String op = operation.get("op");
-                if (op != null && !PATCH_OPS.contains(op)) {
-                    throw new AwsException("BadRequestException",
-                            "Invalid patch operation '" + op + "'. Must be one of: add, remove, replace, "
-                                    + "move, copy, test", 400);
-                }
-            }
-        }
+        requirePatchOpsInEnum(patchOperations, inputName);
         return patchOperations;
+    }
+
+    private void requirePatchOpsInEnum(List<Map<String, String>> patchOperations, String inputName) {
+        if (patchOperations == null) {
+            return;
+        }
+        if (patchOperations.contains(null)) {
+            throw new AwsException("BadRequestException", "Invalid patch operation", 400);
+        }
+        List<String> violations = UsagePlanLimits.opViolations(objectMapper.valueToTree(patchOperations), inputName);
+        if (!violations.isEmpty()) {
+            throw SmithyValidationErrors.validationException(violations);
+        }
     }
 
     // ──────────────────────────── Specific v1 Paths (ORDER MATTERS) ────────────────────────────
@@ -179,7 +172,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             MethodResponse resp = service.putMethodResponse(region, apiId, resourceId, httpMethod, statusCode, request);
             return Response.status(201).entity(toMethodResponseNode(resp).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -193,7 +186,7 @@ public class ApiGatewayController {
                                          @PathParam("statusCode") String statusCode,
                                          String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateMethodResponseInput");
         MethodResponse response = service.updateMethodResponse(
                 region, apiId, resourceId, httpMethod, statusCode, patchOperations);
         return Response.status(201).entity(toMethodResponseNode(response).toString())
@@ -237,7 +230,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             io.floci.aws.services.apigateway.model.IntegrationResponse ir = service.putIntegrationResponse(region, apiId, resourceId, httpMethod, statusCode, request);
             return Response.status(201).entity(toIntegrationResponseNode(ir).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -263,7 +256,7 @@ public class ApiGatewayController {
                                               @PathParam("statusCode") String statusCode,
                                               String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateIntegrationResponseInput");
         io.floci.aws.services.apigateway.model.IntegrationResponse integrationResponse = service.updateIntegrationResponse(region, apiId, resourceId, httpMethod, statusCode, patchOperations);
         return Response.ok(toIntegrationResponseNode(integrationResponse).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -310,7 +303,7 @@ public class ApiGatewayController {
 
     @GET
     @Path("/restapis/{apiId}/stages/{stageName}/exports/{exportType}")
-    @Produces({MediaType.APPLICATION_JSON, "application/yaml"})
+    @Produces({MediaTypes.APPLICATION_JSON_UTF8, "application/yaml"})
     public Response getExport(@Context HttpHeaders headers, @PathParam("apiId") String apiId,
                               @PathParam("stageName") String stageName, @PathParam("exportType") String exportType,
                               @QueryParam("extensions") String extensions) {
@@ -328,11 +321,11 @@ public class ApiGatewayController {
         }
         try {
             String body = "application/yaml".equals(contentType)
-                    ? new YAMLMapper().writeValueAsString(document) : document.toString();
+                    ? JacksonConfig.yamlMapper().writeValueAsString(document) : document.toString();
             return Response.ok(body).type(contentType)
                     .header("Content-Disposition", "attachment; filename=\"" + apiId + "-" + exportType
                             + ("application/yaml".equals(contentType) ? ".yaml" : ".json") + "\"").build();
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Cannot serialize API export", e);
         }
     }
@@ -392,15 +385,16 @@ public class ApiGatewayController {
                         throw new AwsException("BadRequestException", "Each patch operation must be an object", 400);
                     }
                     patchOperations.add(operation);
-                } catch (IllegalArgumentException e) {
+                } catch (IllegalArgumentException | JacksonException e) {
                     throw new AwsException("BadRequestException", "Invalid patch operation", 400);
                 }
             }
 
+            requirePatchOpsInEnum(patchOperations, "updateAccountInput");
             return Response.ok(toAccountNode(service.updateAccount(region, patchOperations)).toString())
                     .type(MediaType.APPLICATION_JSON)
                     .build();
-        } catch (IOException | IllegalArgumentException e) {
+        } catch (JacksonException | IllegalArgumentException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -422,7 +416,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             RestApi api = service.createRestApi(region, request);
             return Response.status(201).entity(toApiNode(region, api).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -460,7 +454,7 @@ public class ApiGatewayController {
     @Path("/restapis/{apiId}")
     public Response updateRestApi(@Context HttpHeaders headers, @PathParam("apiId") String apiId, String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateRestApiInput");
         RestApi api = service.updateRestApi(region, apiId, patchOperations);
         return Response.ok(toApiNode(region, api).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -505,7 +499,7 @@ public class ApiGatewayController {
                                    @PathParam("resourceId") String resourceId,
                                    String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateResourceInput");
         ApiGatewayResource resource = service.updateResource(region, apiId, resourceId, patchOperations);
         return Response.ok(toResourceNode(resource).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -522,7 +516,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             ApiGatewayResource resource = service.createResource(region, apiId, parentId, request);
             return Response.status(201).entity(toResourceNode(resource).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -552,7 +546,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             MethodConfig method = service.putMethod(region, apiId, resourceId, httpMethod, request);
             return Response.status(201).entity(toMethodNode(method, resourceId).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -575,7 +569,7 @@ public class ApiGatewayController {
                                  @PathParam("httpMethod") String httpMethod,
                                  String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateMethodInput");
         MethodConfig method = service.updateMethod(region, apiId, resourceId, httpMethod, patchOperations);
         return Response.ok(toMethodNode(method, resourceId).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -606,7 +600,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             io.floci.aws.services.apigateway.model.Integration integration = service.putIntegration(region, apiId, resourceId, httpMethod, request);
             return Response.status(201).entity(toIntegrationNode(integration, resourceId).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -629,7 +623,7 @@ public class ApiGatewayController {
                                       @PathParam("httpMethod") String httpMethod,
                                       String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateIntegrationInput");
         io.floci.aws.services.apigateway.model.Integration integration = service.updateIntegration(region, apiId, resourceId, httpMethod, patchOperations);
         return Response.ok(toIntegrationNode(integration, resourceId).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -658,7 +652,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             io.floci.aws.services.apigateway.model.Deployment deployment = service.createDeployment(region, apiId, request);
             return Response.status(201).entity(toDeploymentNode(deployment).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -686,7 +680,7 @@ public class ApiGatewayController {
     @Path("/restapis/{apiId}/deployments/{deploymentId}")
     public Response updateDeployment(@Context HttpHeaders headers, @PathParam("apiId") String apiId, @PathParam("deploymentId") String deploymentId, String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateDeploymentInput");
         io.floci.aws.services.apigateway.model.Deployment deployment = service.updateDeployment(region, apiId, deploymentId, patchOperations);
         return Response.ok(toDeploymentNode(deployment).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -712,7 +706,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             io.floci.aws.services.apigateway.model.Stage stage = service.createStage(region, apiId, request);
             return Response.status(201).entity(toStageNode(stage).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -724,7 +718,7 @@ public class ApiGatewayController {
                                 @PathParam("stageName") String stageName,
                                 String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateStageInput");
         io.floci.aws.services.apigateway.model.Stage stage = service.updateStage(region, apiId, stageName, patchOperations);
         return Response.ok(toStageNode(stage).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -752,7 +746,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             io.floci.aws.services.apigateway.model.Authorizer auth = service.createAuthorizer(region, apiId, request);
             return Response.status(201).entity(toAuthorizerNode(auth).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -761,7 +755,7 @@ public class ApiGatewayController {
     @Path("/restapis/{apiId}/authorizers/{authorizerId}")
     public Response updateAuthorizer(@Context HttpHeaders headers, @PathParam("apiId") String apiId, @PathParam("authorizerId") String authorizerId, String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateAuthorizerInput");
         io.floci.aws.services.apigateway.model.Authorizer authorizer = service.updateAuthorizer(region, apiId, authorizerId, patchOperations);
         return Response.ok(toAuthorizerNode(authorizer).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -800,7 +794,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             ApiKey key = service.createApiKey(region, request);
             return Response.status(201).entity(toApiKeyNode(key).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -860,7 +854,7 @@ public class ApiGatewayController {
                                  @PathParam("apiKeyId") String apiKeyId,
                                  String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateApiKeyInput");
         ApiKey key = service.updateApiKey(region, apiKeyId, patchOperations);
         ObjectNode node = toApiKeyNode(key);
         node.remove("value");
@@ -903,10 +897,10 @@ public class ApiGatewayController {
             node = objectMapper.reader()
                     .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
                     .readTree(body);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new AwsException("SerializationException", null, 400);
         }
-        if (node == null || !node.isContainerNode()) {
+        if (node == null || !node.isContainer()) {
             throw new AwsException("SerializationException", null, 400);
         }
         return node;
@@ -936,7 +930,7 @@ public class ApiGatewayController {
     public Response updateUsagePlan(@Context HttpHeaders headers, @PathParam("usagePlanId") String usagePlanId, String body) {
         String region = regionResolver.resolveRegion(headers);
         checkUpdateUsagePlanInput(body);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateUsagePlanInput");
         UsagePlan plan = service.updateUsagePlan(region, usagePlanId, patchOperations);
         return Response.ok(toUsagePlanNode(plan, true).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -950,7 +944,7 @@ public class ApiGatewayController {
         JsonNode node;
         try {
             node = objectMapper.readTree(body);
-        } catch (JsonProcessingException | IllegalArgumentException expected) {
+        } catch (JacksonException | IllegalArgumentException expected) {
             // parsePatchOperations answers a body that is not JSON, as it does for every PATCH operation.
             return;
         }
@@ -958,7 +952,7 @@ public class ApiGatewayController {
             return;
         }
         ApiGatewayRequestShapes.check("UpdateUsagePlan", node);
-        List<String> violations = UsagePlanLimits.opViolations(node.path("patchOperations"));
+        List<String> violations = UsagePlanLimits.opViolations(node.path("patchOperations"), "updateUsagePlanInput");
         if (!violations.isEmpty()) {
             throw SmithyValidationErrors.validationException(violations);
         }
@@ -981,7 +975,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             UsagePlanKey key = service.createUsagePlanKey(region, usagePlanId, request);
             return Response.status(201).entity(toUsagePlanKeyNode(key).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1078,7 +1072,7 @@ public class ApiGatewayController {
             GatewayResponse response = service.putGatewayResponse(region, apiId, responseType, request);
             return Response.status(201).entity(toGatewayResponseNode(response).toString())
                     .type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1111,7 +1105,7 @@ public class ApiGatewayController {
                                           @PathParam("responseType") String responseType,
                                           String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateGatewayResponseInput");
         GatewayResponse response = service.updateGatewayResponse(region, apiId, responseType, patchOperations);
         return Response.ok(toGatewayResponseNode(response).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -1137,7 +1131,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             RequestValidator validator = service.createRequestValidator(region, apiId, request);
             return Response.status(201).entity(toRequestValidatorNode(validator).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1169,7 +1163,7 @@ public class ApiGatewayController {
                                            @PathParam("validatorId") String validatorId,
                                            String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateRequestValidatorInput");
         RequestValidator validator = service.updateRequestValidator(region, apiId, validatorId, patchOperations);
         return Response.ok(toRequestValidatorNode(validator).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -1195,7 +1189,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             io.floci.aws.services.apigateway.model.Model model = service.createModel(region, apiId, request);
             return Response.status(201).entity(toModelNode(model).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1235,7 +1229,7 @@ public class ApiGatewayController {
     @Path("/restapis/{apiId}/models/{modelName}")
     public Response updateModel(@Context HttpHeaders headers, @PathParam("apiId") String apiId, @PathParam("modelName") String modelName, String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateModelInput");
         io.floci.aws.services.apigateway.model.Model model = service.updateModel(region, apiId, modelName, patchOperations);
         return Response.ok(toModelNode(model).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -1263,7 +1257,7 @@ public class ApiGatewayController {
             DocumentationPart part = service.createDocumentationPart(region, apiId, request);
             return Response.status(201).entity(objectMapper.valueToTree(part).toString())
                     .type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1296,7 +1290,7 @@ public class ApiGatewayController {
     public Response updateDocumentationPart(@Context HttpHeaders headers, @PathParam("apiId") String apiId,
                                             @PathParam("partId") String partId, String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> operations = parsePatchOperations(body);
+        List<Map<String, String>> operations = parsePatchOperations(body, "updateDocumentationPartInput");
         DocumentationPart part = service.updateDocumentationPart(region, apiId, partId, operations);
         return Response.ok(objectMapper.valueToTree(part).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -1321,7 +1315,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             CustomDomain domain = service.createDomainName(region, request);
             return Response.status(201).entity(toDomainNode(region, domain).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1329,6 +1323,7 @@ public class ApiGatewayController {
     @GET
     @Path("/domainnames")
     public Response getDomainNames(@Context HttpHeaders headers,
+                                   @QueryParam("limit") String limit, @QueryParam("position") String position,
                                    @Context UriInfo uriInfo) {
         String resourceOwner = uriInfo.getQueryParameters().getFirst("resourceOwner");
         List<String> owners = List.of("SELF", "OTHER_ACCOUNTS");
@@ -1337,11 +1332,9 @@ public class ApiGatewayController {
                     SmithyValidationErrors.notInEnum(resourceOwner, "resourceOwner", owners));
         }
         String region = regionResolver.resolveRegion(headers);
-        List<CustomDomain> domains = service.getDomainNames(region);
-        ObjectNode root = objectMapper.createObjectNode();
-        ArrayNode items = root.putArray("item");
-        domains.forEach(d -> items.add(toDomainNode(region, d)));
-        return Response.ok(root.toString()).type(MediaType.APPLICATION_JSON).build();
+        PaginatedResult<CustomDomain> page = service.getDomainNamePage(
+                region, pageLimit(limit), requestedPosition(position, uriInfo), resourceOwner);
+        return pageResponse(page, domain -> toDomainNode(region, domain));
     }
 
     @GET
@@ -1355,7 +1348,7 @@ public class ApiGatewayController {
     @Path("/domainnames/{domainName}")
     public Response updateDomainName(@Context HttpHeaders headers, @PathParam("domainName") String domainName, String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateDomainNameInput");
         CustomDomain domain = service.updateDomainName(region, domainName, patchOperations);
         return Response.ok(toDomainNode(region, domain).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -1379,7 +1372,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             BasePathMapping mapping = service.createBasePathMapping(region, domainName, request);
             return Response.status(201).entity(toMappingNode(mapping).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1406,7 +1399,7 @@ public class ApiGatewayController {
     @Path("/domainnames/{domainName}/basepathmappings/{basePath}")
     public Response updateBasePathMapping(@Context HttpHeaders headers, @PathParam("domainName") String domainName, @PathParam("basePath") String basePath, String body) {
         String region = regionResolver.resolveRegion(headers);
-        List<Map<String, String>> patchOperations = parsePatchOperations(body);
+        List<Map<String, String>> patchOperations = parsePatchOperations(body, "updateBasePathMappingInput");
         BasePathMapping mapping = service.updateBasePathMapping(region, domainName, basePath, patchOperations);
         return Response.ok(toMappingNode(mapping).toString()).type(MediaType.APPLICATION_JSON).build();
     }
@@ -1430,7 +1423,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Api api = v2Service.createApi(region, request);
             return Response.status(201).entity(toV2ApiNode(api).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1490,7 +1483,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Api updatedApi = v2Service.updateApi(region, apiId, request);
             return Response.ok(toV2ApiNode(updatedApi).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1538,7 +1531,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Route route = v2Service.createRoute(region, apiId, request);
             return Response.status(201).entity(toV2RouteNode(route).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1581,7 +1574,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Route updatedRoute = v2Service.updateRoute(region, apiId, routeId, request);
             return Response.ok(toV2RouteNode(updatedRoute).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1595,7 +1588,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Integration integration = v2Service.createIntegration(region, apiId, request);
             return Response.status(201).entity(toV2IntegrationNode(integration).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1639,7 +1632,7 @@ public class ApiGatewayController {
             Integration integration = v2Service.updateIntegration(region, apiId, integrationId, request);
             return Response.ok(toV2IntegrationNode(integration).toString())
                     .type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1658,7 +1651,7 @@ public class ApiGatewayController {
             // AWS provisions asynchronously and answers 202 Accepted.
             return Response.status(202).entity(toV1VpcLinkNode(link).toString())
                     .type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1691,7 +1684,7 @@ public class ApiGatewayController {
                                     String body) {
         String region = regionResolver.resolveRegion(headers);
         io.floci.aws.services.apigateway.model.VpcLink link =
-                service.updateVpcLink(region, vpcLinkId, parsePatchOperations(body));
+                service.updateVpcLink(region, vpcLinkId, parsePatchOperations(body, "updateVpcLinkInput"));
         return Response.ok(toV1VpcLinkNode(link).toString()).type(MediaType.APPLICATION_JSON).build();
     }
 
@@ -1731,7 +1724,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             VpcLink link = v2Service.createVpcLink(region, request);
             return Response.status(201).entity(toV2VpcLinkNode(link).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1766,7 +1759,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             VpcLink link = v2Service.updateVpcLink(region, vpcLinkId, request);
             return Response.ok(toV2VpcLinkNode(link).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1918,7 +1911,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             RouteResponse rr = v2Service.createRouteResponse(region, apiId, routeId, request);
             return Response.status(201).entity(toV2RouteResponseNode(rr).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1960,7 +1953,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             RouteResponse rr = v2Service.updateRouteResponse(region, apiId, routeId, routeResponseId, request);
             return Response.ok(toV2RouteResponseNode(rr).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -1990,7 +1983,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             IntegrationResponse ir = v2Service.createIntegrationResponse(region, apiId, integrationId, request);
             return Response.status(201).entity(toV2IntegrationResponseNode(ir).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2032,7 +2025,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             IntegrationResponse ir = v2Service.updateIntegrationResponse(region, apiId, integrationId, integrationResponseId, request);
             return Response.ok(toV2IntegrationResponseNode(ir).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2057,7 +2050,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Authorizer authorizer = v2Service.createAuthorizer(region, apiId, request);
             return Response.status(201).entity(toV2AuthorizerNode(authorizer).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2101,7 +2094,7 @@ public class ApiGatewayController {
             Authorizer authorizer = v2Service.updateAuthorizer(region, apiId, authorizerId, request);
             return Response.ok(toV2AuthorizerNode(authorizer).toString())
                     .type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2115,7 +2108,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Stage stage = v2Service.createStage(region, apiId, request);
             return Response.status(201).entity(toV2StageNode(stage).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2159,7 +2152,7 @@ public class ApiGatewayController {
             Stage stage = v2Service.updateStage(region, apiId, stageName, request);
             return Response.ok(toV2StageNode(stage).toString())
                     .type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2173,7 +2166,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Deployment deployment = v2Service.createDeployment(region, apiId, request);
             return Response.status(201).entity(toV2DeploymentNode(deployment).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2217,7 +2210,7 @@ public class ApiGatewayController {
             Deployment deployment = v2Service.updateDeployment(region, apiId, deploymentId, request);
             return Response.ok(toV2DeploymentNode(deployment).toString())
                     .type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2233,7 +2226,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Model model = v2Service.createModel(region, apiId, request);
             return Response.status(201).entity(toV2ModelNode(model).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2280,7 +2273,7 @@ public class ApiGatewayController {
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             Model model = v2Service.updateModel(region, apiId, modelId, request);
             return Response.ok(toV2ModelNode(model).toString()).type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2309,7 +2302,7 @@ public class ApiGatewayController {
             Map<String, String> tags = (Map<String, String>) request.get("tags");
             v2Service.tagResource(resourceArn, tags);
             return Response.status(201).entity("{}").type(MediaType.APPLICATION_JSON).build();
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2405,7 +2398,7 @@ public class ApiGatewayController {
     // Full JSON string escaping, not just quotes: a pretty-printed policy carries newlines, and
     // those must be escaped too or the provider's quote-and-unquote step fails to parse it.
     private static String escapePolicy(String policy) {
-        return new String(JsonStringEncoder.getInstance().quoteAsString(policy));
+        return new String(JsonStringEncoder.getInstance().quoteAsCharArray(policy));
     }
 
     private ObjectNode toResourceNode(ApiGatewayResource r) {
@@ -2431,6 +2424,9 @@ public class ApiGatewayController {
         node.put("httpMethod", m.getHttpMethod());
         node.put("authorizationType", m.getAuthorizationType());
         node.put("apiKeyRequired", m.isApiKeyRequired());
+        if (m.getOperationName() != null) {
+            node.put("operationName", m.getOperationName());
+        }
         if (m.getAuthorizerId() != null) node.put("authorizerId", m.getAuthorizerId());
         if (m.getAuthorizationScopes() != null && !m.getAuthorizationScopes().isEmpty()) {
             node.set("authorizationScopes", objectMapper.valueToTree(m.getAuthorizationScopes()));
@@ -2564,7 +2560,9 @@ public class ApiGatewayController {
     private ObjectNode toMethodSettingNode(MethodSetting setting) {
         ObjectNode node = objectMapper.createObjectNode();
         node.put("metricsEnabled", setting.isMetricsEnabled());
-        node.put("loggingLevel", setting.getLoggingLevel());
+        if (setting.getLoggingLevel() != null) {
+            node.put("loggingLevel", setting.getLoggingLevel());
+        }
         node.put("dataTraceEnabled", setting.isDataTraceEnabled());
         node.put("throttlingBurstLimit", setting.getThrottlingBurstLimit());
         node.put("throttlingRateLimit", setting.getThrottlingRateLimit());
@@ -2679,7 +2677,7 @@ public class ApiGatewayController {
             @SuppressWarnings("unchecked")
             Map<String, Object> request = objectMapper.readValue(body, Map.class);
             return request;
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("BadRequestException", e.getMessage(), 400);
         }
     }
@@ -2917,6 +2915,12 @@ public class ApiGatewayController {
         }
         if (i.getConnectionType() != null) node.put("connectionType", i.getConnectionType());
         if (i.getConnectionId() != null) node.put("connectionId", i.getConnectionId());
+        if (i.getPassthroughBehavior() != null) {
+            node.put("passthroughBehavior", i.getPassthroughBehavior());
+        }
+        if (i.getContentHandlingStrategy() != null) {
+            node.put("contentHandlingStrategy", i.getContentHandlingStrategy());
+        }
         if (i.getTlsConfig() != null) {
             ObjectNode tlsConfig = node.putObject("tlsConfig");
             if (i.getTlsConfig().getServerNameToVerify() != null) {

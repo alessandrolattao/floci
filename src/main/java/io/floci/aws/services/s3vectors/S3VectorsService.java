@@ -1,12 +1,9 @@
 package io.floci.aws.services.s3vectors;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonDocuments;
+import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.common.StoredResourceArns;
@@ -18,8 +15,8 @@ import io.floci.aws.services.s3vectors.model.VectorIndex;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
@@ -55,8 +52,6 @@ public class S3VectorsService implements StoredResourceArns {
     private static final String INDEX_EXISTS = "An index with the specified name already exists";
     private static final Logger LOG = Logger.getLogger(S3VectorsService.class);
     private static final Pattern TAG_CHARACTERS = Pattern.compile("[\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*");
-    private static final ObjectReader STRICT_JSON_READER =
-            new ObjectMapper().reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     /** What a vector bucket's ARN resource starts with, its name following. */
     private static final String BUCKET_RESOURCE = "bucket/";
     /** What follows a bucket's ARN in the ARN of one of its indexes, the index's name following. */
@@ -382,12 +377,7 @@ public class S3VectorsService implements StoredResourceArns {
         if (policy == null || policy.isBlank()) {
             throw new AwsException("ValidationException", "Policy must be a non-empty JSON object.", 400);
         }
-        try {
-            JsonNode parsed = STRICT_JSON_READER.readTree(policy);
-            if (parsed == null || !parsed.isObject()) {
-                throw new AwsException("ValidationException", "Policy must be a valid JSON object.", 400);
-            }
-        } catch (IOException e) {
+        if (!JsonDocuments.isObject(policy)) {
             throw new AwsException("ValidationException", "Policy must be a valid JSON object.", 400);
         }
     }
@@ -533,6 +523,30 @@ public class S3VectorsService implements StoredResourceArns {
                         .filter(index -> arn.equals(index.getIndexArn())).map(VectorIndex::getTags)
                         .orElse(Map.of());
         return new LinkedHashMap<>(tags);
+    }
+
+    /**
+     * The policy S3 Vectors holds on the vector bucket {@code arn} names, or on the bucket of the index it names, which
+     * the bucket's policy governs too; read in the account and Region the ARN names, whichever account asks. Empty for
+     * another ARN, a bucket or index S3 Vectors does not hold, or a bucket with no policy.
+     */
+    public Optional<String> storedBucketPolicy(String arn) {
+        if (!AwsArnUtils.isArnFor(arn, "s3vectors")) {
+            return Optional.empty();
+        }
+        AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
+        if (!parsed.resource().startsWith(BUCKET_RESOURCE)) {
+            return Optional.empty();
+        }
+        String path = parsed.resource().substring(BUCKET_RESOURCE.length());
+        int segment = path.indexOf(INDEX_SEGMENT);
+        String bucketName = segment < 0 ? path : path.substring(0, segment);
+        return AccountAwareStorageBackend.readInAccount(store, parsed.accountId(),
+                        buildStorageKey(parsed.region(), bucketName))
+                .filter(held -> segment < 0 ? arn.equals(held.getVectorBucketArn())
+                        : Optional.ofNullable(held.getIndexes().get(path.substring(segment + INDEX_SEGMENT.length())))
+                                .filter(index -> arn.equals(index.getIndexArn())).isPresent())
+                .map(VectorBucket::getPolicy);
     }
 
     public Map<String, String> listTagsForResource(String resourceArn, String region) {
@@ -686,9 +700,9 @@ public class S3VectorsService implements StoredResourceArns {
      * matching the ListVectors input contract.
      */
     public ListVectorsResult listVectors(String bucketName, String indexName, String indexArn,
-                                          int maxResults, String nextToken, String region) {
+                                          Integer maxResults, String nextToken, String region) {
+        int limit = Pagination.validatePageSize(maxResults, 500, 1000, "ValidationException");
         VectorIndex index = resolveIndex(bucketName, indexName, indexArn, region);
-        int limit = maxResults > 0 ? Math.min(maxResults, 1000) : 500;
         String lastKey = decodeToken(nextToken);
 
         List<VectorData> allVectors = index.getVectors().values().stream()

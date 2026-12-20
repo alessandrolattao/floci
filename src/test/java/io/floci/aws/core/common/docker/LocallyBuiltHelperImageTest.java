@@ -5,16 +5,30 @@ import com.github.dockerjava.api.command.BuildImageCmd;
 import com.github.dockerjava.api.command.BuildImageResultCallback;
 import com.github.dockerjava.api.command.InfoCmd;
 import com.github.dockerjava.api.command.InspectImageCmd;
+import com.github.dockerjava.api.exception.DockerClientException;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.Info;
+import io.floci.aws.core.common.Digests;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -32,6 +46,7 @@ class LocallyBuiltHelperImageTest {
 
     private static final String DEFAULT_IMAGE = "floci/network-helper:local";
     private static final String DOCKERFILE = "/docker/network-helper.Dockerfile";
+    private static final String CONTEXT_DOCKERFILE = "/docker/native-platform-helper.Dockerfile";
 
     private DockerClient dockerClient;
     private ContainerBuilder containerBuilder;
@@ -83,6 +98,86 @@ class LocallyBuiltHelperImageTest {
         verify(build).withPull(true);
     }
 
+    @Test
+    void replacesDockerfileOnlyCacheAndSendsDeclaredFilesToDocker() throws Exception {
+        stubResolvedImage();
+        CachedImageStubs.image(dockerClient, DEFAULT_IMAGE, "linux", "amd64",
+                CachedImageStubs.recipe(CONTEXT_DOCKERFILE));
+        BuildImageCmd build = stubBuildReturning("sha256:context");
+
+        LocallyBuiltHelperImage.ensureBuilt(dockerClient, containerBuilder,
+                DEFAULT_IMAGE, DEFAULT_IMAGE, CONTEXT_DOCKERFILE);
+
+        ArgumentCaptor<InputStream> captured = ArgumentCaptor.forClass(InputStream.class);
+        verify(dockerClient).buildImageCmd(captured.capture());
+        Map<String, byte[]> files = new HashMap<>();
+        try (TarArchiveInputStream archive = new TarArchiveInputStream(captured.getValue())) {
+            TarArchiveEntry entry;
+            while ((entry = archive.getNextEntry()) != null) {
+                files.put(entry.getName(), archive.readNBytes(Math.toIntExact(entry.getSize())));
+            }
+        }
+        assertEquals(Set.of("Dockerfile", "helper-context.txt"), files.keySet());
+        try (InputStream resource = getClass().getResourceAsStream("/docker/helper-context.txt")) {
+            assertArrayEquals(resource.readAllBytes(), files.get("helper-context.txt"));
+        }
+        verify(build).withLabels(Map.of(LocallyBuiltHelperImage.RECIPE_LABEL,
+                LocallyBuiltHelperImage.recipe(files)));
+    }
+
+    @Test
+    void reusesCacheWhenAllDeclaredFilesAndPlatformMatch() throws Exception {
+        stubResolvedImage();
+        Map<String, byte[]> context;
+        try (InputStream dockerfile = getClass().getResourceAsStream(CONTEXT_DOCKERFILE)) {
+            context = LocallyBuiltHelperImage.buildContext(CONTEXT_DOCKERFILE, dockerfile.readAllBytes());
+        }
+        CachedImageStubs.image(dockerClient, DEFAULT_IMAGE, "linux", "amd64",
+                LocallyBuiltHelperImage.recipe(context));
+
+        LocallyBuiltHelperImage.ensureBuilt(dockerClient, containerBuilder,
+                DEFAULT_IMAGE, DEFAULT_IMAGE, CONTEXT_DOCKERFILE);
+
+        verify(dockerClient, never()).buildImageCmd(any(InputStream.class));
+    }
+
+    @Test
+    void recipeChangesWhenADeclaredFileChangesEvenIfDockerfileDoesNot() {
+        byte[] dockerfile = "FROM scratch\n".getBytes(StandardCharsets.UTF_8);
+        Map<String, byte[]> files = new HashMap<>();
+        files.put("Dockerfile", dockerfile);
+        assertEquals(Digests.sha256Hex(dockerfile), LocallyBuiltHelperImage.recipe(files));
+        files.put("message.txt", "hello\n".getBytes(StandardCharsets.UTF_8));
+        String recipe = LocallyBuiltHelperImage.recipe(files);
+        assertNotEquals(Digests.sha256Hex(dockerfile), recipe);
+        files.put("message.txt", "updated\n".getBytes(StandardCharsets.UTF_8));
+        assertNotEquals(recipe, LocallyBuiltHelperImage.recipe(files));
+    }
+
+    @Test
+    void recipeIsOrderIndependentAndMatchesTheExpectedDigest() {
+        Map<String, byte[]> forward = new LinkedHashMap<>();
+        forward.put("Dockerfile", "FROM scratch\n".getBytes(StandardCharsets.UTF_8));
+        forward.put("message.txt", "hello\n".getBytes(StandardCharsets.UTF_8));
+        Map<String, byte[]> reverse = new LinkedHashMap<>();
+        reverse.put("message.txt", forward.get("message.txt"));
+        reverse.put("Dockerfile", forward.get("Dockerfile"));
+        assertEquals(LocallyBuiltHelperImage.recipe(forward), LocallyBuiltHelperImage.recipe(reverse));
+        assertEquals("9ebbd75b37d6c7247eb4d72616765a848b1482e313ae89048ed1ccbf30b16b30", LocallyBuiltHelperImage.recipe(forward));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "duplicate, Invalid helper build-context filename: helper-context.txt",
+            "unsafe, Invalid helper build-context filename: ../helper-context.txt",
+            "missing, Missing helper build-context file: /docker/absent-helper-context.txt"
+    })
+    void rejectsInvalidDeclaredContextBeforeDockerBuild(String fixture, String expectedMessage) {
+        IOException error = assertThrows(IOException.class, () -> LocallyBuiltHelperImage.buildContext(
+                "/docker/" + fixture + "-context.Dockerfile", "FROM scratch\n".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(expectedMessage, error.getMessage());
+    }
+
     @ParameterizedTest
     @CsvSource({"missing", "old-recipe"})
     void replacesNativeHelperFromAnOlderRecipe(String previous) {
@@ -109,6 +204,22 @@ class LocallyBuiltHelperImageTest {
                 DEFAULT_IMAGE, DEFAULT_IMAGE, DOCKERFILE);
 
         verify(build).withPlatform(expected);
+    }
+
+    // Catches: a build that waits for its image without a deadline, so one stalled stream holds the build lock, and
+    // every caller that needs the image, for good.
+    @Test
+    void aBuildThatOutlastsItsDeadlineFails() throws Exception {
+        stubMissingImage();
+        BuildImageCmd build = stubBuildReturning("sha256:late");
+        BuildImageResultCallback stalled = mock(BuildImageResultCallback.class);
+        when(stalled.awaitImageId(LocallyBuiltHelperImage.BUILD_TIMEOUT.toSeconds(), TimeUnit.SECONDS))
+                .thenThrow(new DockerClientException("Awaiting image id timeout."));
+        when(build.exec(any())).thenReturn(stalled);
+
+        assertThrows(DockerClientException.class, () -> LocallyBuiltHelperImage.ensureBuilt(dockerClient,
+                containerBuilder, DEFAULT_IMAGE, DEFAULT_IMAGE, DOCKERFILE));
+        verify(stalled, never()).awaitImageId();
     }
 
     @Test
@@ -158,7 +269,8 @@ class LocallyBuiltHelperImageTest {
         BuildImageCmd buildCmd = mock(BuildImageCmd.class, RETURNS_SELF);
         when(dockerClient.buildImageCmd(any(InputStream.class))).thenReturn(buildCmd);
         BuildImageResultCallback result = mock(BuildImageResultCallback.class);
-        when(result.awaitImageId()).thenReturn(imageId);
+        when(result.awaitImageId(LocallyBuiltHelperImage.BUILD_TIMEOUT.toSeconds(), TimeUnit.SECONDS))
+                .thenReturn(imageId);
         when(buildCmd.exec(any())).thenReturn(result);
         return buildCmd;
     }

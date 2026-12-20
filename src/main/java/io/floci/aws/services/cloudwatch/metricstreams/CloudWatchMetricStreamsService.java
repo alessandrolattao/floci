@@ -1,21 +1,23 @@
 package io.floci.aws.services.cloudwatch.metricstreams;
 
-import com.fasterxml.jackson.core.type.TypeReference;
+import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.storage.StorageBackend;
+import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.cloudwatch.dashboards.CloudWatchDashboardsService;
 import io.floci.aws.services.cloudwatch.metricstreams.model.MetricStream;
 import io.floci.aws.services.cloudwatch.metricstreams.model.MetricStreamFilter;
 import io.floci.aws.services.cloudwatch.metricstreams.model.MetricStreamStatisticsConfiguration;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -66,6 +68,7 @@ public class CloudWatchMetricStreamsService {
      */
     public MetricStream putMetricStream(MetricStream stream, String region) {
         requireParameter(stream.getName(), "Name");
+        requireValidName(stream.getName());
         requireParameter(stream.getFirehoseArn(), "FirehoseArn");
         requireParameter(stream.getRoleArn(), "RoleArn");
         requireParameter(stream.getOutputFormat(), "OutputFormat");
@@ -100,7 +103,15 @@ public class CloudWatchMetricStreamsService {
 
     public MetricStream getMetricStream(String name, String region) {
         requireParameter(name, "Name");
-        return streamStore.get(key(region, name)).orElseThrow(() -> notFound(name));
+        requireValidName(name);
+        return streamStore.get(key(region, name)).orElseThrow(CloudWatchMetricStreamsService::notFound);
+    }
+
+    /** PutMetricStream's Name documentation gives the characters: A-Z, a-z, 0-9, "-" and "_". Get answers the same way. */
+    private static void requireValidName(String name) {
+        if (!CloudWatchDashboardsService.VALID_NAME.matcher(name).matches()) {
+            throw new AwsException("InvalidParameterValue", "Invalid Name", 400);
+        }
     }
 
     /** Deleting a stream that is not there is a no-op, which is how AWS answers it. */
@@ -134,26 +145,26 @@ public class CloudWatchMetricStreamsService {
     }
 
     /**
-     * Every named stream is resolved before any is changed, so a batch that names a missing
-     * stream fails as a whole instead of leaving the earlier names already switched. The model
-     * declares ResourceNotFoundException on GetMetricStream alone, so an unknown name here is
-     * InvalidParameterValue.
+     * Names that match no stream are skipped and an empty list is a no-op, as on AWS; the
+     * existing names in the same batch still change state. An absent list (null) or a name outside
+     * 1 to 255 characters is refused with the Query protocol's ValidationError; the JSON handler
+     * answers the same message as ValidationException.
      */
     private void setState(List<String> names, String state, String region) {
-        if (names == null || names.isEmpty()) {
-            throw new AwsException("MissingParameter", "The parameter Names is required.", 400);
+        if (names == null) {
+            throw SmithyValidationErrors.validationError(SmithyValidationErrors.notNull("names"));
         }
-        List<MetricStream> streams = new ArrayList<>();
-        for (String name : names) {
-            streams.add(streamStore.get(key(region, name)).orElseThrow(() ->
-                    new AwsException("InvalidParameterValue",
-                            "Metric stream " + name + " does not exist.", 400)));
+        String violation = SmithyValidationErrors.memberLengthOutOfRange("names", names, 1, 255);
+        if (violation != null) {
+            throw SmithyValidationErrors.validationError(violation);
         }
         long now = Instant.now().getEpochSecond();
-        for (MetricStream stream : streams) {
-            stream.setState(state);
-            stream.setLastUpdateDate(now);
-            streamStore.put(key(region, stream.getName()), stream);
+        for (String name : names) {
+            streamStore.get(key(region, name)).ifPresent(stream -> {
+                stream.setState(state);
+                stream.setLastUpdateDate(now);
+                streamStore.put(key(region, name), stream);
+            });
         }
         LOG.debugv("Metric streams {0} in {1} are now {2}", names, region, state);
     }
@@ -192,20 +203,27 @@ public class CloudWatchMetricStreamsService {
      * taggable resource it owns, so the handler needs to know which service should answer.
      */
     public static boolean isMetricStreamArn(String resourceArn) {
-        return resourceArn != null && resourceArn.contains(":metric-stream/");
+        // The resource part the ARN starts with, not a match anywhere in it: another kind's name may hold this word
+        // (an alarm named x:metric-stream/y).
+        return AwsArnUtils.resourceIfArnFor(resourceArn, "cloudwatch")
+                .filter(resource -> resource.startsWith("metric-stream/")).isPresent();
     }
 
-    public Map<String, String> listTagsForResource(String resourceArn, String region) {
-        return requireStream(resourceArn, region).getTags();
+    /**
+     * The resource's tags, as a copy taken under the monitor its tag changes hold, so a concurrent change, IAM's read
+     * of them for an {@code aws:ResourceTag} condition included, sees them whole or not at all.
+     */
+    public synchronized Map<String, String> listTagsForResource(String resourceArn, String region) {
+        return new LinkedHashMap<>(requireStream(resourceArn, region).getTags());
     }
 
-    public void tagResource(String resourceArn, Map<String, String> tags, String region) {
+    public synchronized void tagResource(String resourceArn, Map<String, String> tags, String region) {
         MetricStream stream = requireStream(resourceArn, region);
         stream.getTags().putAll(tags);
         streamStore.put(key(region, stream.getName()), stream);
     }
 
-    public void untagResource(String resourceArn, List<String> tagKeys, String region) {
+    public synchronized void untagResource(String resourceArn, List<String> tagKeys, String region) {
         MetricStream stream = requireStream(resourceArn, region);
         tagKeys.forEach(stream.getTags()::remove);
         streamStore.put(key(region, stream.getName()), stream);
@@ -214,12 +232,10 @@ public class CloudWatchMetricStreamsService {
     /**
      * Resolves the stream an ARN names, or reports that nothing does. The tag operations declare
      * {@code ResourceNotFoundException}, the same code {@code GetMetricStream} already answers
-     * with, so an unknown ARN here reads the same way an unknown name does.
+     * with, so an unknown ARN here reads the same way an unknown name does: no message.
      */
     private MetricStream requireStream(String resourceArn, String region) {
-        return findByArn(resourceArn, region).orElseThrow(() ->
-                new AwsException("ResourceNotFoundException",
-                        "Metric stream " + resourceArn + " does not exist.", 404));
+        return findByArn(resourceArn, region).orElseThrow(CloudWatchMetricStreamsService::notFound);
     }
 
     private Optional<MetricStream> findByArn(String resourceArn, String region) {
@@ -238,8 +254,8 @@ public class CloudWatchMetricStreamsService {
         return region + "::" + name;
     }
 
-    private static AwsException notFound(String name) {
-        return new AwsException("ResourceNotFoundException",
-                "Metric stream " + name + " does not exist.", 404);
+    /** AWS answers GetMetricStream's ResourceNotFoundException by its code alone, with no message. */
+    private static AwsException notFound() {
+        return new AwsException("ResourceNotFoundException", null, 404);
     }
 }

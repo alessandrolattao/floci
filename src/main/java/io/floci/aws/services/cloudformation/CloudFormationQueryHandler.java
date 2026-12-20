@@ -1,8 +1,10 @@
 package io.floci.aws.services.cloudformation;
 
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.AwsQueryLists;
 import io.floci.aws.core.common.AwsQueryResponse;
 import io.floci.aws.core.common.RequestContext;
+import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.core.common.XmlBuilder;
 import io.floci.aws.services.cloudformation.model.ChangeSet;
@@ -144,13 +146,14 @@ public class CloudFormationQueryHandler {
         String templateUrl = params.getFirst("TemplateURL");
         Map<String, String> parameters = extractParameters(params);
         List<String> capabilities = extractList(params, "Capabilities.member.");
+        List<String> resourceTypes = resourceTypes(params);
         Map<String, String> tags = extractTags(params);
         String stackPolicy = cfnService.resolveStackPolicy(params.getFirst("StackPolicyBody"),
                 params.getFirst("StackPolicyURL"), " to be applied after stack creation");
 
         boolean terminationProtection = Boolean.parseBoolean(params.getFirst("EnableTerminationProtection"));
         ChangeSet initial = cfnService.createChangeSetForCreateStack(stackName, "initial-create",
-                templateBody, templateUrl, parameters, capabilities, tags, region,
+                templateBody, templateUrl, parameters, capabilities, resourceTypes, tags, region,
                 terminationProtection, stackPolicy);
         cfnService.recordDelegatedRoleBoundary(initial.getStackId(), region, delegatedRoleBoundary());
         try {
@@ -185,6 +188,7 @@ public class CloudFormationQueryHandler {
         Map<String, String> parameters =
                 extractParameters(params, cfnService.currentParameters(stackName, region));
         List<String> capabilities = extractList(params, "Capabilities.member.");
+        List<String> resourceTypes = resourceTypes(params);
         Map<String, String> tags = extractTags(params);
         String stackPolicy = cfnService.resolveStackPolicy(params.getFirst("StackPolicyBody"),
                 params.getFirst("StackPolicyURL"), " to be applied after stack update");
@@ -192,9 +196,9 @@ public class CloudFormationQueryHandler {
         String changeSetName = "update-" + UUID.randomUUID().toString().substring(0, 8);
         ChangeSet cs = usePreviousTemplate
                 ? cfnService.createChangeSetFromPreviousTemplate(stackName, changeSetName,
-                        parameters, capabilities, tags, region, stackPolicy)
+                        parameters, capabilities, resourceTypes, tags, region, stackPolicy)
                 : cfnService.createChangeSetForUpdateStack(stackName, changeSetName,
-                        templateBody, templateUrl, parameters, capabilities, tags, region, stackPolicy);
+                        templateBody, templateUrl, parameters, capabilities, resourceTypes, tags, region, stackPolicy);
         // An update that submits what the stack already has is refused, and leaves no change set
         // behind, as UpdateStack does on AWS.
         if (CloudFormationService.NO_CHANGES_REASON.equals(cs.getStatusReason())) {
@@ -327,15 +331,16 @@ public class CloudFormationQueryHandler {
         Map<String, String> parameters =
                 extractParameters(params, cfnService.currentParameters(stackName, region));
         List<String> capabilities = extractList(params, "Capabilities.member.");
+        List<String> resourceTypes = resourceTypes(params);
         Map<String, String> tags = extractTags(params);
 
         // The CreateChangeSet operation, unlike the change sets CreateStack/UpdateStack build
         // internally, may attach a CREATE change set to a stack still in REVIEW_IN_PROGRESS.
         ChangeSet cs = usePreviousTemplate
-                ? cfnService.createChangeSetFromPreviousTemplate(stackName, changeSetName,
-                        parameters, capabilities, tags, region, null)
+                ? cfnService.createChangeSetForRequestUsingPreviousTemplate(stackName, changeSetName,
+                        parameters, capabilities, resourceTypes, tags, region)
                 : cfnService.createChangeSetForRequest(stackName, changeSetName, changeSetType,
-                        templateBody, templateUrl, parameters, capabilities, tags, region);
+                        templateBody, templateUrl, parameters, capabilities, resourceTypes, tags, region);
 
         String xml = new XmlBuilder()
                 .start("CreateChangeSetResponse", CF_NS)
@@ -508,6 +513,7 @@ public class CloudFormationQueryHandler {
                    .elem("ResourceType", e.getResourceType())
                    .elem("ResourceStatus", e.getResourceStatus())
                    .elem("ResourceStatusReason", e.getResourceStatusReason())
+                   .elem("ClientRequestToken", e.getClientRequestToken())
                    .elem("Timestamp", ISO.format(e.getTimestamp()))
                    .end("member");
             }
@@ -564,6 +570,16 @@ public class CloudFormationQueryHandler {
     private Response describeStackResource(MultivaluedMap<String, String> params, String region) {
         String stackName = params.getFirst("StackName");
         String logicalId = params.getFirst("LogicalResourceId");
+        List<String> missing = new ArrayList<>();
+        if (stackName == null) {
+            missing.add(SmithyValidationErrors.notNull("stackName"));
+        }
+        if (logicalId == null) {
+            missing.add(SmithyValidationErrors.notNull("logicalResourceId"));
+        }
+        if (!missing.isEmpty()) {
+            return xmlError("ValidationError", SmithyValidationErrors.message(missing), 400);
+        }
         try {
             CloudFormationService.StackResourcesView view =
                     cfnService.describeStackResourcesView(stackName, null, null, region);
@@ -599,16 +615,18 @@ public class CloudFormationQueryHandler {
 
     private Response getTemplate(MultivaluedMap<String, String> params, String region) {
         String stackName = params.getFirst("StackName");
+        String changeSetName = params.getFirst("ChangeSetName");
         String templateStage = params.getFirst("TemplateStage");
         try {
-            String template = cfnService.getTemplate(stackName, templateStage, region);
+            CloudFormationService.StagedTemplate template =
+                    cfnService.getTemplate(stackName, changeSetName, templateStage, region);
             XmlBuilder xml = new XmlBuilder()
                     .start("GetTemplateResponse", CF_NS)
                     .start("GetTemplateResult")
-                    .elem("TemplateBody", template);
+                    .elem("TemplateBody", template.body());
 
             xml.start("StagesAvailable");
-            for (String stage : cfnService.templateStagesAvailable()) {
+            for (String stage : template.stagesAvailable()) {
                 xml.elem("member", stage);
             }
             xml.end("StagesAvailable");
@@ -713,18 +731,19 @@ public class CloudFormationQueryHandler {
 
     private Response listStacks(MultivaluedMap<String, String> params, String region) {
         List<String> statusFilter = extractList(params, "StackStatusFilter.member.");
-        List<Stack> stacks = cfnService.listStacks(region).stream()
-                .filter(stack -> statusFilter.isEmpty() || statusFilter.contains(stack.getStatus()))
-                .toList();
         XmlBuilder xml = new XmlBuilder()
                 .start("ListStacksResponse", CF_NS)
                 .start("ListStacksResult")
                 .start("StackSummaries");
-        for (Stack s : stacks) {
+        for (Stack s : cfnService.listStacks(region)) {
+            String status = cfnService.reportedStackStatus(s);
+            if (!statusFilter.isEmpty() && !statusFilter.contains(status)) {
+                continue;
+            }
             xml.start("member")
                .elem("StackId", s.getStackId())
                .elem("StackName", s.getStackName())
-               .elem("StackStatus", s.getStatus())
+               .elem("StackStatus", status)
                .elem("CreationTime", ISO.format(s.getCreationTime()));
             if (s.getDeletionTime() != null) {
                 xml.elem("DeletionTime", ISO.format(s.getDeletionTime()));
@@ -761,10 +780,12 @@ public class CloudFormationQueryHandler {
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     private String stackToXml(Stack s) {
+        String status = cfnService.reportedStackStatus(s);
+        String reason = "DELETE_IN_PROGRESS".equals(status) ? null : s.getStatusReason();
         XmlBuilder xml = new XmlBuilder().start("member")
                 .elem("StackId", s.getStackId())
                 .elem("StackName", s.getStackName())
-                .elem("StackStatus", s.getStatus())
+                .elem("StackStatus", status)
                 .elem("EnableTerminationProtection", String.valueOf(s.isEnableTerminationProtection()))
                 .elem("CreationTime", ISO.format(s.getCreationTime()));
         if (s.getLastUpdatedTime() != null) {
@@ -773,8 +794,8 @@ public class CloudFormationQueryHandler {
         if (s.getDeletionTime() != null) {
             xml.elem("DeletionTime", ISO.format(s.getDeletionTime()));
         }
-        if (s.getStatusReason() != null) {
-            xml.elem("StackStatusReason", s.getStatusReason());
+        if (reason != null) {
+            xml.elem("StackStatusReason", reason);
         }
         xml.start("Capabilities");
         for (String cap : s.getCapabilities()) {
@@ -881,6 +902,14 @@ public class CloudFormationQueryHandler {
         boolean supplied = params.keySet().stream().anyMatch(name ->
                 "Tags".equals(name) || "Tags.member".equals(name) || name.startsWith("Tags.member."));
         return supplied ? result : null;
+    }
+
+    /**
+     * The resource types a create or update says it works with, {@code ResourceTypes}, read as every Query list is
+     * ({@link AwsQueryLists}), so the stack is held to the same list IAM's {@code cloudformation:ResourceTypes} reads.
+     */
+    private static List<String> resourceTypes(MultivaluedMap<String, String> params) {
+        return AwsQueryLists.values(params, "ResourceTypes", null);
     }
 
     private List<String> extractList(MultivaluedMap<String, String> params, String prefix) {

@@ -1,6 +1,6 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import io.floci.aws.core.common.ApiShapeConverter;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.cloudformation.provisioners.ProvisionContext.NamedChange;
@@ -10,6 +10,7 @@ import io.floci.aws.services.iot.model.IotTopicRule;
 import io.floci.aws.services.iot.model.Thing;
 import jakarta.enterprise.context.ApplicationScoped;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -205,8 +206,8 @@ public class IotCfnProvisioner implements CfnResourceProvisioner {
         if (props == null || !props.hasNonNull("TopicRulePayload")) {
             throw new IllegalArgumentException(TOPIC_RULE + " requires TopicRulePayload");
         }
-        JsonNode payload = CfnApiShapeConverter.convert(ctx.engine().resolveNode(props.get("TopicRulePayload")),
-                CfnApiShapeConverter.OMIT_NULL_PROPERTIES);
+        JsonNode payload = ApiShapeConverter.convert(ctx.engine().resolveNode(props.get("TopicRulePayload")),
+                ApiShapeConverter.OMIT_NULL_PROPERTIES);
         Map<String, String> tags = ctx.resolveTags(props, "Tags");
         String region = ctx.region();
         if (ctx.isUpdate() && !change.replaces()) {
@@ -253,7 +254,7 @@ public class IotCfnProvisioner implements CfnResourceProvisioner {
         JsonNode resolved = ctx.engine().resolveNode(props.get("AttributePayload"));
         JsonNode values = resolved == null ? null : resolved.path("Attributes");
         if (values != null && values.isObject()) {
-            values.fields().forEachRemaining(field ->
+            values.properties().iterator().forEachRemaining(field ->
                     attributes.put(field.getKey(), ctx.engine().resolve(field.getValue())));
         }
         return attributes;

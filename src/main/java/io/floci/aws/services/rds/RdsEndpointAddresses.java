@@ -1,26 +1,31 @@
 package io.floci.aws.services.rds;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsEndpoints;
-import io.floci.aws.core.common.ContainerTeardown;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.common.Resettable;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
-import io.floci.aws.core.common.docker.DockerHostResolver;
-import io.floci.aws.core.storage.AccountAwareStorageBackend;
+import io.floci.aws.core.common.docker.DockerBridgeAddress;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ec2.Ec2Service;
+import io.floci.aws.services.ec2.SecurityGroupFirewallManager;
+import io.floci.aws.services.ec2.VpcAddressRelayRoutes;
 import io.floci.aws.services.ec2.VpcAddressRelays;
 import io.floci.aws.services.ec2.VpcContainerLeases;
 import io.floci.aws.services.ec2.VpcDependencyProvider;
+import io.floci.aws.services.ec2.VpcRouteTableListener;
+import io.floci.aws.services.ec2.model.RouteTable;
 import io.floci.aws.services.rds.model.DbCluster;
 import io.floci.aws.services.rds.model.DbEndpoint;
 import io.floci.aws.services.rds.model.DbInstance;
+import io.floci.core.docker.ContainerTeardown;
+import io.floci.core.docker.DockerHostResolver;
+import io.floci.core.lifecycle.Resettable;
+import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.util.List;
 import java.util.Locale;
@@ -49,7 +54,8 @@ import java.util.concurrent.ThreadLocalRandom;
  * address.
  */
 @ApplicationScoped
-public class RdsEndpointAddresses implements VpcDependencyProvider, ContainerTeardown, Resettable {
+public class RdsEndpointAddresses implements VpcDependencyProvider, ContainerTeardown, Resettable,
+        VpcRouteTableListener {
 
     static final String SERVICE = "rds-endpoint";
     private static final Logger LOG = Logger.getLogger(RdsEndpointAddresses.class);
@@ -84,33 +90,16 @@ public class RdsEndpointAddresses implements VpcDependencyProvider, ContainerTea
     @Inject
     public RdsEndpointAddresses(EmulatorConfig config, Ec2Service ec2Service, RegionResolver regionResolver,
                                 ContainerBuilder containerBuilder, ContainerLifecycleManager lifecycleManager,
-                                DockerHostResolver dockerHostResolver, StorageFactory storageFactory) {
+                                DockerHostResolver dockerHostResolver, StorageFactory storageFactory,
+                                SecurityGroupFirewallManager firewallManager,
+                                DockerBridgeAddress dockerBridgeAddress) {
         this(config, regionResolver, dockerHostResolver, new VpcAddressRelays(
                 new VpcContainerLeases(ec2Service, "RDS endpoint", lifecycleManager::getDockerClient),
                 containerBuilder, lifecycleManager, config, SERVICE, config.services().ec2().socatImage(),
                 config.services().rds().dockerNetwork().orElse(null),
-                stored(storageFactory.create("rds", "rds-endpoint-relays.json",
-                        new TypeReference<Map<String, VpcAddressRelays.Placement>>() {}))));
-    }
-
-    /** The relays that may exist, kept with RDS's records so a restart finds every one. */
-    private static VpcAddressRelays.Placements stored(AccountAwareStorageBackend<VpcAddressRelays.Placement> store) {
-        return new VpcAddressRelays.Placements() {
-            @Override
-            public void put(VpcAddressRelays.Placement placement) {
-                store.putForAccount(placement.relay().accountId(), placement.relay().id(), placement);
-            }
-
-            @Override
-            public void remove(VpcAddressRelays.Placement placement) {
-                store.deleteForAccount(placement.relay().accountId(), placement.relay().id());
-            }
-
-            @Override
-            public List<VpcAddressRelays.Placement> all() {
-                return store.scanAllAccounts();
-            }
-        };
+                VpcAddressRelays.Placements.stored(storageFactory.create("rds", "rds-endpoint-relays.json",
+                        new TypeReference<Map<String, VpcAddressRelays.Placement>>() {})),
+                VpcAddressRelayRoutes.of(config, ec2Service, firewallManager, dockerBridgeAddress)));
     }
 
     RdsEndpointAddresses(EmulatorConfig config, RegionResolver regionResolver, DockerHostResolver dockerHostResolver,
@@ -119,6 +108,20 @@ public class RdsEndpointAddresses implements VpcDependencyProvider, ContainerTea
         this.regionResolver = regionResolver;
         this.dockerHostResolver = dockerHostResolver;
         this.relays = relays;
+    }
+
+    /**
+     * Stops programming the relays' routes as Floci shuts down; a reset keeps them, as its relays are served again.
+     */
+    @Override
+    public void beginShutdown() {
+        relays.close();
+    }
+
+    /** As {@link #beginShutdown}, should the shutdown teardown not have run. */
+    @PreDestroy
+    void close() {
+        relays.close();
     }
 
     /** Whether new endpoints go in their VPC: the setting on, outside mock mode, with Docker-backed VPC networks. */
@@ -451,6 +454,18 @@ public class RdsEndpointAddresses implements VpcDependencyProvider, ContainerTea
     @Override
     public boolean hasVpcDependency(String region, String vpcId) {
         return relays.holdsVpc(regionResolver.getAccountId(), region, vpcId);
+    }
+
+    /** Programs the VPC routes of the endpoints of the route table's VPC. */
+    @Override
+    public void onRouteTableUpdated(String region, RouteTable routeTable) {
+        relays.routeTableUpdated(region, routeTable);
+    }
+
+    /** Programs the VPC routes of the endpoints of the VPC, a target of whose routes changed. */
+    @Override
+    public void onVpcTargetsChanged(String accountId, String region, String vpcId) {
+        relays.vpcChanged(accountId, region, vpcId);
     }
 
     @Override

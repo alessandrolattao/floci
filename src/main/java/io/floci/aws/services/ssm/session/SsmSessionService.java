@@ -1,6 +1,5 @@
 package io.floci.aws.services.ssm.session;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -9,7 +8,6 @@ import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.RequestScopes;
-import io.floci.aws.core.common.Resettable;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.AccountAwareStorageBackend.AccountEntry;
 import io.floci.aws.core.storage.StorageFactory;
@@ -20,10 +18,12 @@ import io.floci.aws.services.ssmmessages.SsmMessageGateway;
 import io.floci.aws.services.ssmmessages.SsmMessageGateway.Node;
 import io.floci.aws.services.ssmmessages.SsmMessageGateway.SessionRequest;
 import io.floci.aws.services.ssmmessages.SsmMessageGateway.SessionState;
+import io.floci.core.lifecycle.Resettable;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.UriBuilder;
+import tools.jackson.core.type.TypeReference;
 
 import java.net.URI;
 import java.time.Clock;

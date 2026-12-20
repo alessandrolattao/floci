@@ -1,25 +1,37 @@
 package io.floci.aws.services.pipes;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsErrorResponse;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
+import io.floci.aws.core.common.MediaTypes;
+import io.floci.aws.core.common.PaginatedResult;
+import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.pipes.model.DesiredState;
 import io.floci.aws.services.pipes.model.Pipe;
 import io.floci.aws.services.pipes.model.PipeState;
 import jakarta.inject.Inject;
-import jakarta.ws.rs.*;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.DELETE;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.PUT;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriInfo;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
 /**
@@ -28,7 +40,7 @@ import java.util.Map;
  * <p>Pipes uses standard HTTP verbs with JSON bodies — not JSON 1.1 (X-Amz-Target) or Query protocol.
  */
 @Path("/")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 @Consumes(MediaType.APPLICATION_JSON)
 public class PipesController {
 
@@ -148,18 +160,24 @@ public class PipesController {
                               @QueryParam("TargetPrefix") String targetPrefix,
                               @QueryParam("DesiredState") String desiredStateStr,
                               @QueryParam("CurrentState") String currentStateStr,
+                              @QueryParam("Limit") String limit,
+                              @Context UriInfo uriInfo,
                               @Context HttpHeaders headers) {
         String region = regionResolver.resolveRegion(headers);
         try {
             DesiredState desiredState = parseDesiredState(desiredStateStr);
             PipeState currentState = parsePipeState(currentStateStr);
-            List<Pipe> pipes = pipesService.listPipes(namePrefix, sourcePrefix, targetPrefix,
-                    desiredState, currentState, region);
+            PaginatedResult<Pipe> page = pipesService.listPipes(namePrefix, sourcePrefix, targetPrefix,
+                    desiredState, currentState, Pagination.parseMaxResults(limit, "Limit", "ValidationException"),
+                    Pagination.rawQueryToken(uriInfo, "NextToken"), region);
 
             ObjectNode response = objectMapper.createObjectNode();
             ArrayNode pipesArray = response.putArray("Pipes");
-            for (Pipe pipe : pipes) {
+            for (Pipe pipe : page.items()) {
                 pipesArray.add(buildPipeListEntry(pipe));
+            }
+            if (page.nextToken() != null) {
+                response.put("NextToken", page.nextToken());
             }
             return Response.ok(response).build();
         } catch (AwsException e) {
@@ -246,7 +264,7 @@ public class PipesController {
     private String textOrNull(JsonNode node, String field) {
         JsonNode value = node.get(field);
         if (value == null || value.isNull() || value.isMissingNode()) return null;
-        return value.asText();
+        return JsonNodes.asText(value);
     }
 
     private DesiredState parseDesiredState(String state) {
@@ -270,7 +288,7 @@ public class PipesController {
     private Map<String, String> parseTags(JsonNode tagsNode) {
         Map<String, String> tags = new HashMap<>();
         if (tagsNode != null && tagsNode.isObject()) {
-            tagsNode.fields().forEachRemaining(e -> tags.put(e.getKey(), e.getValue().asText()));
+            tagsNode.properties().iterator().forEachRemaining(e -> tags.put(e.getKey(), JsonNodes.asText(e.getValue())));
         }
         return tags;
     }

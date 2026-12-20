@@ -1,21 +1,23 @@
 package io.floci.aws.services.firehose;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
+import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.services.firehose.model.DeliveryStreamDescription;
 import io.floci.aws.services.firehose.model.DeliveryStreamDescription.KinesisStreamSource;
 import io.floci.aws.services.firehose.model.DeliveryStreamDescription.S3Destination;
+import io.floci.aws.services.firehose.model.HttpEndpointDestination;
 import io.floci.aws.services.firehose.model.Record;
 import io.floci.aws.services.firehose.model.RedshiftDestination;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 @ApplicationScoped
@@ -34,7 +36,7 @@ public class FirehoseJsonHandler {
         if (request == null || !request.has("DeliveryStreamName") || request.get("DeliveryStreamName").isNull()) {
             throw new AwsException("InvalidArgumentException", "Delivery stream name must not be null or empty.", 400);
         }
-        String name = request.get("DeliveryStreamName").asText();
+        String name = JsonNodes.asText(request.get("DeliveryStreamName"));
         if (name.isEmpty() || name.length() > 64 || !name.matches("[a-zA-Z0-9_.-]+")) {
             throw new AwsException("InvalidArgumentException",
                     "Delivery stream name must be between 1 and 64 characters and contain only letters, numbers, underscores, hyphens, or periods.", 400);
@@ -67,6 +69,19 @@ public class FirehoseJsonHandler {
                     dropExtendedOnlyMembersFromLegacyShape(redshift.getS3Backup());
                     RedshiftDestinationValidator.validateConfiguration(redshift, "redshiftDestinationConfiguration");
                 }
+                HttpEndpointDestination httpEndpoint = null;
+                if (request.hasNonNull("HttpEndpointDestinationConfiguration")) {
+                    if (s3 != null || redshift != null) {
+                        throw new AwsException("InvalidArgumentException",
+                                "Only one destination configuration may be specified.", 400);
+                    }
+                    httpEndpoint = mapper.treeToValue(FirehoseRequestShapes.httpEndpointConfiguration(
+                            request.get("HttpEndpointDestinationConfiguration")), HttpEndpointDestination.class);
+                    dropExtendedOnlyMembersFromLegacyShape(httpEndpoint.getS3());
+                    FirehoseRequestShapes.checkSecrets(httpEndpoint, "httpEndpointDestinationConfiguration");
+                    S3DestinationValidator.validateWireShape(httpEndpoint.getS3(),
+                            "httpEndpointDestinationConfiguration.s3Configuration");
+                }
                 List<DeliveryStreamDescription.Tag> tags = new ArrayList<>();
                 if (request.has("Tags")) {
                     requireListSize(request.get("Tags"), "Tags", 1, 50);
@@ -75,7 +90,7 @@ public class FirehoseJsonHandler {
                     }
                 }
                 String deliveryStreamType = request.has("DeliveryStreamType")
-                        ? request.get("DeliveryStreamType").asText() : null;
+                        ? JsonNodes.asText(request.get("DeliveryStreamType")) : null;
                 if (deliveryStreamType != null && !DELIVERY_STREAM_TYPES.contains(deliveryStreamType)) {
                     throw new AwsException("InvalidArgumentException",
                             "DeliveryStreamType must be one of " + DELIVERY_STREAM_TYPES + ".", 400);
@@ -83,14 +98,17 @@ public class FirehoseJsonHandler {
                 KinesisStreamSource source = request.has("KinesisStreamSourceConfiguration")
                         ? mapper.treeToValue(request.get("KinesisStreamSourceConfiguration"), KinesisStreamSource.class)
                         : null;
-                String arn = firehoseService.createDeliveryStream(
-                        region, name, s3, redshift, tags, deliveryStreamType, source);
+                String arn = httpEndpoint != null
+                        ? firehoseService.createHttpEndpointDeliveryStream(
+                                region, name, httpEndpoint, tags, deliveryStreamType, source)
+                        : firehoseService.createDeliveryStream(
+                                region, name, s3, redshift, tags, deliveryStreamType, source);
                 yield Response.ok(Map.of("DeliveryStreamARN", arn)).build();
             }
             case "UpdateDestination" -> {
                 String name = getDeliveryStreamName(request);
-                String currentVersionId = request.has("CurrentDeliveryStreamVersionId") ? request.get("CurrentDeliveryStreamVersionId").asText() : "";
-                String destinationId = request.has("DestinationId") ? request.get("DestinationId").asText() : "";
+                String currentVersionId = request.has("CurrentDeliveryStreamVersionId") ? JsonNodes.asText(request.get("CurrentDeliveryStreamVersionId")) : "";
+                String destinationId = request.has("DestinationId") ? JsonNodes.asText(request.get("DestinationId")) : "";
                 S3Destination update = null;
                 if (request.has("ExtendedS3DestinationUpdate")) {
                     update = mapper.treeToValue(request.get("ExtendedS3DestinationUpdate"), S3Destination.class);
@@ -100,7 +118,19 @@ public class FirehoseJsonHandler {
                     dropExtendedOnlyMembersFromLegacyShape(update);
                     S3DestinationValidator.validateWireShape(update, "s3DestinationUpdate");
                 }
-                if (request.hasNonNull("RedshiftDestinationUpdate")) {
+                if (request.hasNonNull("HttpEndpointDestinationUpdate")) {
+                    if (update != null || request.hasNonNull("RedshiftDestinationUpdate")) {
+                        throw new AwsException("InvalidArgumentException",
+                                "Only one destination update may be specified.", 400);
+                    }
+                    HttpEndpointDestination httpUpdate = mapper.treeToValue(FirehoseRequestShapes.httpEndpointUpdate(
+                            request.get("HttpEndpointDestinationUpdate")), HttpEndpointDestination.class);
+                    dropExtendedOnlyMembersFromLegacyShape(httpUpdate.getS3());
+                    FirehoseRequestShapes.checkSecrets(httpUpdate, "httpEndpointDestinationUpdate");
+                    S3DestinationValidator.validateWireShape(httpUpdate.getS3(),
+                            "httpEndpointDestinationUpdate.s3Update");
+                    firehoseService.updateHttpEndpointDestination(name, currentVersionId, destinationId, httpUpdate);
+                } else if (request.hasNonNull("RedshiftDestinationUpdate")) {
                     if (update != null) {
                         throw new AwsException("InvalidArgumentException",
                                 "Only one destination update may be specified.", 400);
@@ -127,9 +157,9 @@ public class FirehoseJsonHandler {
                 String keyArn = null;
                 if (input != null && !input.isNull()) {
                     keyType = input.has("KeyType") && !input.get("KeyType").isNull()
-                            ? input.get("KeyType").asText() : null;
+                            ? JsonNodes.asText(input.get("KeyType")) : null;
                     keyArn = input.has("KeyARN") && !input.get("KeyARN").isNull()
-                            ? input.get("KeyARN").asText() : null;
+                            ? JsonNodes.asText(input.get("KeyARN")) : null;
                     if (keyType == null || keyType.isBlank()) {
                         throw new AwsException("InvalidArgumentException", "KeyType is required.", 400);
                     }
@@ -147,22 +177,24 @@ public class FirehoseJsonHandler {
                 yield Response.ok(Map.of("DeliveryStreamDescription", withoutSecrets(desc))).build();
             }
             case "ListDeliveryStreams" -> {
-                JsonNode limitNode = request.get("Limit");
-                int limit = limitNode == null || limitNode.isNull() ? 10 : limitNode.asInt();
-                if (limitNode != null && !limitNode.isNull()
-                        && (!limitNode.isIntegralNumber() || !limitNode.canConvertToInt()
-                        || limit < 1 || limit > 10000)) {
-                    throw new AwsException("ValidationException", "Limit must be between 1 and 10000.", 400);
-                }
+                Integer requestedLimit = optionalLimit(request, 10000);
+                int limit = requestedLimit == null ? 10 : requestedLimit;
                 JsonNode startNode = request.get("ExclusiveStartDeliveryStreamName");
-                String startName = startNode == null || startNode.isNull() ? null : startNode.asText();
+                String startName = startNode == null || startNode.isNull() ? null : JsonNodes.asText(startNode);
                 if (startNode != null && !startNode.isNull()
-                        && (!startNode.isTextual() || startName.length() < 1 || startName.length() > 64
+                        && (!startNode.isString() || startName.length() < 1 || startName.length() > 64
                         || !startName.matches("[a-zA-Z0-9_.-]+"))) {
                     throw new AwsException("ValidationException",
                             "ExclusiveStartDeliveryStreamName must be a valid delivery stream name.", 400);
                 }
-                FirehoseService.DeliveryStreamPage page = firehoseService.listDeliveryStreams(limit, startName);
+                JsonNode typeNode = request.get("DeliveryStreamType");
+                String typeFilter = typeNode == null || typeNode.isNull() ? null : JsonNodes.asText(typeNode);
+                if (typeFilter != null && (!typeNode.isString() || !DELIVERY_STREAM_TYPES.contains(typeFilter))) {
+                    throw SmithyValidationErrors.validationException(SmithyValidationErrors.notInEnum(
+                            typeFilter, "deliveryStreamType", DELIVERY_STREAM_TYPES));
+                }
+                FirehoseService.DeliveryStreamPage page =
+                        firehoseService.listDeliveryStreams(limit, startName, typeFilter);
                 yield Response.ok(Map.of(
                         "DeliveryStreamNames", page.names(),
                         "HasMoreDeliveryStreams", page.hasMore())).build();
@@ -206,15 +238,15 @@ public class FirehoseJsonHandler {
                 List<String> keys = new ArrayList<>();
                 requireListSize(request.get("TagKeys"), "TagKeys", 1, 50);
                 for (JsonNode kNode : request.get("TagKeys")) {
-                    keys.add(kNode.asText());
+                    keys.add(JsonNodes.asText(kNode));
                 }
                 firehoseService.untagDeliveryStream(name, keys);
                 yield Response.ok(Map.of()).build();
             }
             case "ListTagsForDeliveryStream" -> {
                 String name = getDeliveryStreamName(request);
-                String exclusiveStartTagKey = request.has("ExclusiveStartTagKey") ? request.get("ExclusiveStartTagKey").asText() : null;
-                Integer limit = request.has("Limit") ? request.get("Limit").asInt() : null;
+                String exclusiveStartTagKey = request.has("ExclusiveStartTagKey") ? JsonNodes.asText(request.get("ExclusiveStartTagKey")) : null;
+                Integer limit = optionalLimit(request, 50);
 
                 List<DeliveryStreamDescription.Tag> tags = firehoseService.listTagsForDeliveryStream(name, exclusiveStartTagKey, limit);
                 boolean hasMore = false;
@@ -242,13 +274,14 @@ public class FirehoseJsonHandler {
     }
 
     /**
-     * Returns the description with every Redshift password removed. The stored object is never
-     * touched: in memory mode it is the live instance the delivery path reads the password from.
+     * Returns the description with every Redshift password and HTTP endpoint access key removed. The stored object
+     * is never touched: in memory mode it is the live instance the delivery path reads the password from.
      */
     private DeliveryStreamDescription withoutSecrets(DeliveryStreamDescription desc) {
-        boolean hasRedshift = desc.getDestinations() != null && desc.getDestinations().stream()
-                .anyMatch(d -> d.getRedshiftDestinationDescription() != null);
-        if (!hasRedshift) {
+        boolean hasSecrets = desc.getDestinations() != null && desc.getDestinations().stream()
+                .anyMatch(d -> d.getRedshiftDestinationDescription() != null
+                        || d.getHttpEndpointDestinationDescription() != null);
+        if (!hasSecrets) {
             return desc;
         }
         DeliveryStreamDescription copy = mapper.convertValue(desc, DeliveryStreamDescription.class);
@@ -257,13 +290,17 @@ public class FirehoseJsonHandler {
                 destination.setRedshiftDestinationDescription(
                         destination.getRedshiftDestinationDescription().copyWithoutPassword());
             }
+            if (destination.getHttpEndpointDestinationDescription() != null) {
+                destination.setHttpEndpointDestinationDescription(
+                        destination.getHttpEndpointDestinationDescription().copyWithoutAccessKey());
+            }
         }
         return copy;
     }
 
     /**
-     * Clears {@code DataFormatConversionConfiguration} and
-     * {@code ProcessingConfiguration} from a legacy {@code S3DestinationConfiguration}
+     * Clears {@code DataFormatConversionConfiguration},
+     * {@code ProcessingConfiguration} and {@code DynamicPartitioningConfiguration} from a legacy {@code S3DestinationConfiguration}
      * or {@code S3DestinationUpdate}, which AWS models only on the extended shapes. The
      * two share one class here, which would otherwise let a legacy request store members
      * its contract does not define.
@@ -284,11 +321,28 @@ public class FirehoseJsonHandler {
         if (s3 != null) {
             s3.setDataFormatConversionConfiguration(null);
             s3.setProcessingConfiguration(null);
+            s3.setDynamicPartitioningConfiguration(null);
         }
     }
 
+    private static Integer optionalLimit(JsonNode request, int max) {
+        JsonNode limitNode = request.get("Limit");
+        if (limitNode == null || limitNode.isNull()) {
+            return null;
+        }
+        if (!limitNode.isIntegralNumber() || !JsonNodes.canConvertToLong(limitNode)) {
+            throw new AwsException("ValidationException", "Limit must be between 1 and " + max + ".", 400);
+        }
+        String violation = SmithyValidationErrors.Violations.WITHOUT_VALUES
+                .outOfRange("limit", JsonNodes.longValue(limitNode), 1, max);
+        if (violation != null) {
+            throw SmithyValidationErrors.validationException(violation);
+        }
+        return limitNode.asInt();
+    }
+
     /** DeliveryStreamType values the 2015-08-04 model enumerates. */
-    private static final Set<String> DELIVERY_STREAM_TYPES = Set.of(
+    private static final List<String> DELIVERY_STREAM_TYPES = List.of(
             "DirectPut", "KinesisStreamAsSource", "MSKAsSource", "DatabaseAsSource");
 
     /**

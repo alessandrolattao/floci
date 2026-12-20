@@ -1,11 +1,8 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.NullNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.model.KeyPair;
@@ -14,6 +11,11 @@ import io.floci.aws.services.ssm.SsmService;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.NullNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.HashMap;
 import java.util.List;
@@ -36,7 +38,7 @@ import java.util.TreeMap;
  * <p>Every property is create-only and {@code KeyName} is required, so the resource is always
  * custom-named. An update that changes another property under the same name is refused, as
  * CloudFormation refuses it; one that changes the name creates the new key and leaves the displaced
- * one to the {@link ReplacementCleanup} record.
+ * one for the dispatcher to record through {@link ReplacementCleanup}.
  */
 @ApplicationScoped
 public class Ec2KeyPairCfnProvisioner implements CfnResourceProvisioner {
@@ -56,7 +58,7 @@ public class Ec2KeyPairCfnProvisioner implements CfnResourceProvisioner {
      */
     private static final String CREATED_KEYS_ATTR = "__FlociKeyPairCreatedKeys";
     private static final String UNOWNED_PARAMETERS_ATTR = "__FlociKeyPairUnownedParameters";
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private enum ParameterOwnership {
         OWNED,
@@ -102,7 +104,6 @@ public class Ec2KeyPairCfnProvisioner implements CfnResourceProvisioner {
         if (ctx.isUpdate() && !CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), attributesBefore)) {
             if (madeFrom(readInputs(CREATE_ONLY_INPUTS.read(attributesBefore), r), inputs)) {
                 // No property changed, and a key has nothing that changes in place.
-                ReplacementCleanup.record(r, ctx, attributesBefore);
                 return;
             }
             if (name.equals(ctx.priorPhysicalId())) {
@@ -154,7 +155,6 @@ public class Ec2KeyPairCfnProvisioner implements CfnResourceProvisioner {
             }
             throw failure;
         }
-        ReplacementCleanup.record(r, ctx, attributesBefore);
     }
 
     private void storePrivateKeyParameter(StackResource resource, KeyPair key, String region) {
@@ -232,7 +232,7 @@ public class Ec2KeyPairCfnProvisioner implements CfnResourceProvisioner {
         }
         try {
             return MAPPER.readTree(recorded);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             LOG.warnv("Unreadable key pair inputs on {0}, treating them as unknown: {1}",
                     r.getLogicalId(), e.getMessage());
             return null;
@@ -314,7 +314,7 @@ public class Ec2KeyPairCfnProvisioner implements CfnResourceProvisioner {
     private static String createdKeyId(Map<String, String> attributes, StackResource r) {
         String recordedId = attributes.get("KeyPairId");
         JsonNode inputs = readInputs(CREATE_ONLY_INPUTS.read(attributes), r);
-        return recordedId != null && inputs != null && !inputs.path("PublicKeyMaterial").isTextual()
+        return recordedId != null && inputs != null && !inputs.path("PublicKeyMaterial").isString()
                 ? recordedId : null;
     }
 
@@ -322,7 +322,7 @@ public class Ec2KeyPairCfnProvisioner implements CfnResourceProvisioner {
         Map<String, String> owed = new TreeMap<>();
         JsonNode recorded = readInputs(r.getAttributes().get(CREATED_KEYS_ATTR), r);
         if (recorded != null) {
-            recorded.properties().forEach(e -> owed.put(e.getKey(), e.getValue().asText()));
+            recorded.properties().forEach(e -> owed.put(e.getKey(), JsonNodes.asText(e.getValue())));
         }
         return owed;
     }

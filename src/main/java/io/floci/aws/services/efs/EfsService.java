@@ -1,14 +1,16 @@
 package io.floci.aws.services.efs;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AvailabilityZoneIds;
+import io.floci.aws.core.common.AwsArnUtils;
+import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.common.Resettable;
 import io.floci.aws.core.common.SignedMarkers;
-import io.floci.aws.core.storage.StorageBackend;
+import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.ec2.Ec2Service;
+import io.floci.aws.services.ec2.model.Subnet;
 import io.floci.aws.services.efs.model.AccessPointDescription;
 import io.floci.aws.services.efs.model.BackupPolicy;
 import io.floci.aws.services.efs.model.CreateAccessPointRequest;
@@ -36,13 +38,17 @@ import io.floci.aws.services.efs.model.Tag;
 import io.floci.aws.services.efs.model.TagResourceRequest;
 import io.floci.aws.services.efs.model.UpdateFileSystemProtectionRequest;
 import io.floci.aws.services.efs.model.UpdateFileSystemRequest;
+import io.floci.core.lifecycle.Resettable;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -55,6 +61,7 @@ import java.util.stream.Collectors;
 public class EfsService implements Resettable {
 
     private static final Logger LOG = Logger.getLogger(EfsService.class);
+    private static final String LEGACY_VPC_ID = "vpc-12345678";
     private static final String DEFAULT_IPV4_ADDRESS = "10.0.0.10";
     private static final String DEFAULT_IPV6_ADDRESS = "2001:db8::10";
 
@@ -66,6 +73,7 @@ public class EfsService implements Resettable {
     private final StorageBackend<String, List<LifecyclePolicy>> lifecycleConfigurationStore;
     private final ConcurrentHashMap<String, Object> syncLocks = new ConcurrentHashMap<>();
     private final RegionResolver regionResolver;
+    private final Ec2Service ec2Service;
     private final SignedMarkers pageMarkers = new SignedMarkers(128);
 
     private Object lockFor(String key) {
@@ -73,8 +81,9 @@ public class EfsService implements Resettable {
     }
 
     @Inject
-    public EfsService(StorageFactory storageFactory, RegionResolver regionResolver) {
+    public EfsService(StorageFactory storageFactory, RegionResolver regionResolver, Ec2Service ec2Service) {
         this.regionResolver = regionResolver;
+        this.ec2Service = ec2Service;
         this.fileSystemStore = storageFactory.create("efs", "efs-filesystems.json",
                 new TypeReference<Map<String, FileSystem>>() {});
         this.mountTargetStore = storageFactory.create("efs", "efs-mounttargets.json",
@@ -230,6 +239,14 @@ public class EfsService implements Resettable {
         return accessPointId == null ? Optional.empty() : accessPointStore.get(regionKey(region, accessPointId));
     }
 
+    /** Looks up the exact ARN in its owning account, including outside a request. */
+    public Optional<AccessPointDescription> findAccessPointByArn(String accessPointArn) {
+        AwsArnUtils.Arn arn = AwsArnUtils.parse(accessPointArn);
+        return AccountAwareStorageBackend.readInAccount(
+                        accessPointStore, arn.accountId(), regionKey(arn.region(), arn.resourceId()))
+                .filter(point -> accessPointArn.equals(point.getAccessPointArn()));
+    }
+
     public FileSystem getFileSystem(String region, String fileSystemId) {
         FileSystem fs = fileSystemStore.get(regionKey(region, fileSystemId)).orElse(null);
         if (fs == null) {
@@ -379,6 +396,41 @@ public class EfsService implements Resettable {
         return res;
     }
 
+    /**
+     * The tags of the caller's file system or access point of the id, as a copy taken under the lock its tag changes
+     * hold, so a concurrent change is seen whole or not at all; empty when EFS holds no such resource in the Region or
+     * the one it holds has another ARN than {@code arn}. The resource is found before its lock is taken, so an id or a
+     * Region EFS holds nothing of leaves no lock behind.
+     */
+    public Map<String, String> storedTags(String region, String resourceId, String arn) {
+        if (tagsOf(region, resourceId, arn) == null) {
+            return Map.of();
+        }
+        synchronized (lockFor(regionKey(region, resourceId))) {
+            List<Tag> tags = tagsOf(region, resourceId, arn);
+            Map<String, String> found = new LinkedHashMap<>();
+            for (Tag tag : tags == null ? List.<Tag>of() : tags) {
+                if (tag.getKey() != null) {
+                    found.put(tag.getKey(), tag.getValue());
+                }
+            }
+            return found;
+        }
+    }
+
+    /** The stored tag list of the file system or access point of the id and ARN; null for none EFS holds. */
+    private List<Tag> tagsOf(String region, String resourceId, String arn) {
+        if (resourceId.startsWith("fs-")) {
+            return findFileSystem(region, resourceId).filter(fs -> arn.equals(fs.getFileSystemArn()))
+                    .map(FileSystem::getTags).orElse(null);
+        }
+        if (resourceId.startsWith("fsap-")) {
+            return findAccessPoint(region, resourceId).filter(ap -> arn.equals(ap.getAccessPointArn()))
+                    .map(AccessPointDescription::getTags).orElse(null);
+        }
+        return null;
+    }
+
     private List<Tag> getResourceTags(String region, String resourceId) {
         if (resourceId.startsWith("fs-")) {
             return getFileSystem(region, resourceId).getTags();
@@ -424,13 +476,35 @@ public class EfsService implements Resettable {
         if (addressType == IpAddressType.IPV4_ONLY && request.getIpv6Address() != null) {
             throw EfsException.badRequest("Ipv6Address cannot be specified when IpAddressType is IPV4_ONLY.");
         }
+        // the file system is what the request addresses: a missing one is reported before anything about the subnet
+        getFileSystem(region, request.getFileSystemId());
+        // a mount target lives in the zone and VPC of its subnet, and a subnet EC2 does not hold is refused as AWS does
+        Subnet subnet;
+        try {
+            subnet = ec2Service.requireSubnet(region, request.getSubnetId());
+        } catch (AwsException e) {
+            throw "InvalidSubnetID.NotFound".equals(e.getErrorCode()) ? EfsException.subnetNotFound(request.getSubnetId()) : e;
+        }
         synchronized (lockFor(regionKey(region, request.getFileSystemId()))) {
             FileSystem fs = getFileSystem(region, request.getFileSystemId());
-            
+            if (fs.getAvailabilityZoneName() != null && !fs.getAvailabilityZoneName().equals(subnet.getAvailabilityZone())) {
+                throw EfsException.availabilityZonesMismatch("The subnet is in " + subnet.getAvailabilityZone()
+                        + ", and the One Zone file system is in " + fs.getAvailabilityZoneName() + ".");
+            }
+
             for (MountTarget existing : mountTargetStore.scan(k -> k.startsWith(region + "::"))) {
                 if (existing.getFileSystemId().equals(request.getFileSystemId())) {
                     if (existing.getSubnetId().equals(request.getSubnetId())) {
                         throw EfsException.mountTargetConflict("Mount target already exists in this subnet");
+                    }
+                    // a target stored before the VPC and zone were read from the subnet carries made-up ones, which prove nothing
+                    boolean readFromSubnet = existing.getVpcId() != null && !LEGACY_VPC_ID.equals(existing.getVpcId());
+                    if (readFromSubnet && !existing.getVpcId().equals(subnet.getVpcId())) {
+                        throw EfsException.mountTargetConflict("The mount targets of a file system must all be in the same VPC");
+                    }
+                    if (readFromSubnet && subnet.getAvailabilityZone() != null
+                            && subnet.getAvailabilityZone().equals(existing.getAvailabilityZoneName())) {
+                        throw EfsException.mountTargetConflict("Mount target already exists in this Availability Zone");
                     }
                 }
             }
@@ -449,9 +523,9 @@ public class EfsService implements Resettable {
             }
             mt.setIpAddressType(request.getIpAddressType());
             mt.setLifeCycleState(LifeCycleState.available);
-            mt.setVpcId("vpc-12345678");
-            mt.setAvailabilityZoneName(region + "a");
-            mt.setAvailabilityZoneId(AvailabilityZoneIds.forZoneName(region, region + "a"));
+            mt.setVpcId(subnet.getVpcId());
+            mt.setAvailabilityZoneName(subnet.getAvailabilityZone());
+            mt.setAvailabilityZoneId(subnet.getAvailabilityZoneId());
         mt.setNetworkInterfaceId("eni-" + UUID.randomUUID().toString().replace("-", "").substring(0, 17));
         if (request.getSecurityGroups() != null) {
             mt.setSecurityGroups(new ArrayList<>(request.getSecurityGroups()));

@@ -1,15 +1,16 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.emrcontainers.EmrContainersService;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -33,7 +34,7 @@ class EmrContainersCfnProvisionerTest {
 
     private static final String ID = "vc0123456789abcdefghijklm";
     private static final String ARN = "arn:aws:emr-containers:us-east-1:000000000000:/virtualclusters/" + ID;
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final String TEMPLATE = """
             {"Name": "spark", "ContainerProvider": {"Type": "EKS", "Id": "eks-1",
               "Info": {"EksInfo": {"Namespace": "jobs"}}}, "Tags": [{"Key": "stage", "Value": "prod"}]}
@@ -71,7 +72,7 @@ class EmrContainersCfnProvisionerTest {
     private static JsonNode json(String text) {
         try {
             return MAPPER.readTree(text);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalArgumentException(text, e);
         }
     }
@@ -108,7 +109,7 @@ class EmrContainersCfnProvisionerTest {
         ArgumentCaptor<ObjectNode> created = ArgumentCaptor.forClass(ObjectNode.class);
         verify(service).createVirtualCluster(created.capture());
         ObjectNode request = created.getValue();
-        assertFalse(request.path("clientToken").asText().isBlank());
+        assertFalse(request.path("clientToken").asString().isBlank());
         request.remove("clientToken");
         assertEquals(json("""
                 {"name": "spark", "containerProvider": {"type": "EKS", "id": "eks-1",
@@ -200,9 +201,9 @@ class EmrContainersCfnProvisionerTest {
     void aNewNamespaceReplacesTheVirtualClusterAndLeavesTheOldOneForTheCleanup() {
         when(service.createVirtualCluster(any())).thenReturn(MAPPER.createObjectNode().put("id", "vcnew")
                 .put("name", "spark").put("arn", ARN.replace(ID, "vcnew")));
-        StackResource r = provisioned();
 
-        provisioner.provision(r, json(TEMPLATE.replace("\"jobs\"", "\"etl\"")), ctx(ID, PRIOR));
+        StackResource r = ProvisionContexts.provisionUpdate(provisioner, provisioned(),
+                json(TEMPLATE.replace("\"jobs\"", "\"etl\"")), ctx(ID, PRIOR));
 
         assertEquals("vcnew", r.getPhysicalId());
         assertTrue(provisioner.hasReplacementUpdate(r));

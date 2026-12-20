@@ -1,12 +1,13 @@
 package io.floci.aws.services.codeartifact;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -15,6 +16,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * {@code 16f-UPSTREAM-REPO}: retains npm packages and package versions from another repository in
@@ -158,10 +160,15 @@ public class CodeArtifactNpmUpstreamRepositoryImporter {
                 ? (ObjectNode) merged.get("versions") : merged.putObject("versions");
         ObjectNode distTags = merged.has("dist-tags") && merged.get("dist-tags").isObject()
                 ? (ObjectNode) merged.get("dist-tags") : merged.putObject("dist-tags");
+        // What the candidate's own list leaves out stays out of this one: an Unlisted version there is still
+        // downloadable, so the check below lets it through, but it "is not included in the list of versions
+        // returned to package managers".
+        Set<String> leftOffAtCandidate = service.containerBackedVersionsLeftOffPackageLists(owner, region, domain,
+                candidate, "npm", namespace, packageName);
 
         for (Map.Entry<String, JsonNode> entry : external.path("versions").properties()) {
             String version = entry.getKey();
-            if (versions.has(version)) {
+            if (versions.has(version) || leftOffAtCandidate.contains(version)) {
                 continue;
             }
             try {
@@ -183,11 +190,11 @@ public class CodeArtifactNpmUpstreamRepositoryImporter {
             addedAnything = true;
         }
         for (Map.Entry<String, JsonNode> tag : external.path("dist-tags").properties()) {
-            String tagVersion = tag.getValue().asText(null);
+            String tagVersion = JsonNodes.asText(tag.getValue(), null);
             if (tagVersion == null || !versions.has(tagVersion)) {
                 continue;
             }
-            String currentLocalVersion = distTags.path(tag.getKey()).asText(null);
+            String currentLocalVersion = JsonNodes.asText(distTags.path(tag.getKey()), null);
             boolean currentlyUnset = currentLocalVersion == null;
             boolean currentlyPointsAtARetainedVersion = currentLocalVersion != null
                     && (service.retainedVersionOriginConnection(region, domain, owner, repository, "npm", namespace,
@@ -317,7 +324,7 @@ public class CodeArtifactNpmUpstreamRepositoryImporter {
                         upstreamRepository);
                 return false;
             }
-            String readme = candidateDocument.path("readme").asText("");
+            String readme = JsonNodes.asText(candidateDocument.path("readme"), "");
             Optional<RepositorySidecarManager.StreamedAsset> fetched = verdaccio.fetchPackageVersionAssetStreamed(
                     upstreamRepoId, domain, upstreamRepository, namespace, packageName, version, assetName);
             if (fetched.isEmpty()) {

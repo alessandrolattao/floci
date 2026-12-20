@@ -1,6 +1,7 @@
 package io.floci.aws.services.apigateway;
 
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.testing.ApiGatewayRequests;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
 import io.restassured.response.ValidatableResponse;
@@ -90,23 +91,11 @@ class ApiGatewayDomainNameIntegrationTest {
         // aws-cli examples/apigateway/create-domain-name.rst, Example 1: an edge-optimized domain
         // reports only the distribution name and zone, nothing regional.
         String domain = "edge-only.apigw-domain-it.example.com";
-        createDomain("""
+        ValidatableResponse created = createDomain("""
                 {"domainName":"%s","certificateArn":"%s"}
                 """.formatted(domain, CERTIFICATE_ARN))
-            .body("endpointConfiguration.types[0]", equalTo("EDGE"))
-            .body("$", not(hasKey("regionalDomainName")))
-            .body("$", not(hasKey("regionalHostedZoneId")));
-
-        given().when().get("/domainnames/" + domain).then()
-            .statusCode(200)
-            .body("$", not(hasKey("regionalDomainName")))
-            .body("$", not(hasKey("regionalHostedZoneId")));
-
-        given().when().get("/domainnames").then()
-            .statusCode(200)
-            .body("item.find { it.domainName == '" + domain + "' }", notNullValue())
-            .body("item.find { it.domainName == '" + domain + "' }", not(hasKey("regionalDomainName")))
-            .body("item.find { it.domainName == '" + domain + "' }", not(hasKey("regionalHostedZoneId")));
+            .body("endpointConfiguration.types[0]", equalTo("EDGE"));
+        assertAbsentEverywhere(domain, created, "regionalDomainName", "regionalHostedZoneId");
 
         deleteDomain(domain);
     }
@@ -114,8 +103,6 @@ class ApiGatewayDomainNameIntegrationTest {
     @Test
     void edgeDomainLeavesOffTheRegionalCertificateItWasGiven() {
         String domain = "edge-regional-cert.apigw-domain-it.example.com";
-        String[] regionalKeys = {"regionalDomainName", "regionalHostedZoneId",
-            "regionalCertificateName", "regionalCertificateArn"};
         ValidatableResponse created = createDomain("""
                 {"domainName":"%s",
                  "certificateArn":"%s",
@@ -124,16 +111,23 @@ class ApiGatewayDomainNameIntegrationTest {
                  "endpointConfiguration":{"types":["EDGE"]}}
                 """.formatted(domain, CERTIFICATE_ARN, CERTIFICATE_ARN))
             .body("endpointConfiguration.types[0]", equalTo("EDGE"));
-        ValidatableResponse fetched = given().when().get("/domainnames/" + domain).then().statusCode(200);
-        ValidatableResponse listed = given().when().get("/domainnames").then().statusCode(200)
-            .body("item.find { it.domainName == '" + domain + "' }", notNullValue());
-        for (String key : regionalKeys) {
-            created.body("$", not(hasKey(key)));
-            fetched.body("$", not(hasKey(key)));
-            listed.body("item.find { it.domainName == '" + domain + "' }", not(hasKey(key)));
-        }
+        assertAbsentEverywhere(domain, created,
+            "regionalDomainName", "regionalHostedZoneId", "regionalCertificateName", "regionalCertificateArn");
 
         deleteDomain(domain);
+    }
+
+    /** None of {@code keys} is on the domain in its CreateDomainName, GetDomainName and GetDomainNames answers. */
+    private static void assertAbsentEverywhere(String domain, ValidatableResponse created, String... keys) {
+        ValidatableResponse fetched = given().when().get("/domainnames/" + domain).then().statusCode(200);
+        String listedItem = "item.find { it.domainName == '" + domain + "' }";
+        ValidatableResponse listed = given().when().get("/domainnames").then().statusCode(200)
+            .body(listedItem, notNullValue());
+        for (String key : keys) {
+            created.body("$", not(hasKey(key)));
+            fetched.body("$", not(hasKey(key)));
+            listed.body(listedItem, not(hasKey(key)));
+        }
     }
 
     @Test
@@ -328,7 +322,7 @@ class ApiGatewayDomainNameIntegrationTest {
         createDomain("""
                 {"domainName":"%s","regionalCertificateArn":"%s"}
                 """.formatted(domain, CERTIFICATE_ARN));
-        String mapping = "{\"basePath\":\"v1\",\"restApiId\":\"abc123def4\",\"stage\":\"prod\"}";
+        String mapping = "{\"basePath\":\"v1\",\"restApiId\":\"" + restApiWithProdStage() + "\",\"stage\":\"prod\"}";
         given().contentType(ContentType.JSON).body(mapping)
             .when().post("/domainnames/" + domain + "/basepathmappings").then().statusCode(201);
 
@@ -349,8 +343,9 @@ class ApiGatewayDomainNameIntegrationTest {
     void concurrentMappingCreatesOnOneBasePathAdmitExactlyOne() throws Exception {
         String domain = "mapping-race.apigw-domain-it.example.com";
         service.createDomainName(REGION, Map.of("domainName", domain));
+        String apiId = restApiWithProdStage();
         Outcome outcome = race(8, () -> service.createBasePathMapping(REGION, domain,
-                Map.of("basePath", "v1", "restApiId", "abc123def4", "stage", "prod")), "ConflictException");
+                Map.of("basePath", "v1", "restApiId", apiId, "stage", "prod")), "ConflictException");
 
         assertEquals(1, outcome.succeeded(), "one base path holds one mapping, so exactly one caller may create it");
         assertEquals(7, outcome.rejected());
@@ -418,5 +413,10 @@ class ApiGatewayDomainNameIntegrationTest {
 
     private static void deleteDomain(String domain) {
         given().when().delete("/domainnames/" + domain).then().statusCode(202);
+    }
+
+    /** A REST API deployed to a {@code prod} stage, which a base path mapping may name. */
+    private String restApiWithProdStage() {
+        return ApiGatewayRequests.createRestApi("mapped-api", "prod");
     }
 }

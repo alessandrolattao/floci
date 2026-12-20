@@ -1,7 +1,6 @@
 package io.floci.aws.services.codeartifact;
 
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.core.common.ContainerTeardown;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
@@ -10,6 +9,7 @@ import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
 import io.floci.aws.core.common.docker.PerKeyContainerPool;
 import io.floci.aws.core.common.docker.RunLabelledContainers;
+import io.floci.core.docker.ContainerTeardown;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
@@ -22,7 +22,7 @@ import java.util.UUID;
  * Starts and stops one pypiserver container per CodeArtifact repository backing the {@code pypi}
  * format, the same per-repository shape as Verdaccio (npm) rather than Reposilite's one shared
  * instance. The HTTP protocol lives in {@link PypiserverSidecarClient}. Implements
- * {@link ContainerTeardown} so reset, nuke, and shutdown stop every container this manager started.
+ * {@link ContainerTeardown} so reset and shutdown stop every container this manager started.
  *
  * <p>Each container is configured with authentication disabled (real CodeArtifact authorization
  * happens once at Floci's proxy layer, {@code CodeArtifactPypiController}, before a request ever
@@ -111,7 +111,7 @@ public class PypiserverSidecarManager implements ContainerTeardown {
                 .withLabels(ContainerStorageHelper.resourceIdentityLabels("codeartifact", pypiRepositoryId, null, null))
                 .withLabels(runContainers.labels())
                 .withLoopbackPortBinding(PYPISERVER_PORT, 0)
-                .withDockerNetwork(config.services().dockerNetwork())
+                .withDockerNetwork(config.docker().network())
                 .withEmbeddedDns()
                 .withLogRotation()
                 // The image's entrypoint execs pypi-server, which installs no SIGTERM handler. As
