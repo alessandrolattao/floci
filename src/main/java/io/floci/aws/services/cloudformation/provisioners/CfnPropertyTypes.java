@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /**
@@ -539,11 +540,12 @@ final class CfnPropertyTypes {
 
         @Override
         JsonNode readInteger(String path, String property, JsonNode value) {
-            if (value.isContainer()) {
-                mismatch(path, property, "Integer", containerName(value));
-                return null;
-            }
-            String text = JsonNodes.asText(value).trim();
+            return readScalar(path, property, value, "Integer", INTEGER_RANGE_HINT, false, HandlerReader::integer,
+                    IntNode::valueOf);
+        }
+
+        /** The 32-bit integer {@code text} spells, or null for none. */
+        private static Integer integer(String text) {
             Integer number = null;
             if (SIGNED_WHOLE_NUMBER.matcher(text).matches()) {
                 try {
@@ -552,9 +554,31 @@ final class CfnPropertyTypes {
                     number = null;
                 }
             }
-            record(new Violation(path, "expected type: Integer, found: String" + INTEGER_RANGE_HINT, false),
-                    number != null);
-            return number == null ? value : IntNode.valueOf(number);
+            return number;
+        }
+
+        /**
+         * The scalar {@code value} at {@code path} read as a {@code type}. A container is a mismatch and yields
+         * null. Its trimmed text is otherwise what {@code convert} makes of it, turned into a node by
+         * {@code converted}; text that does not convert is a type violation, ending with {@code hint}, and stays
+         * as the template gives it, unless it is blank and {@code blankIsNoValue}, when it is no value.
+         */
+        private <T> JsonNode readScalar(String path, String property, JsonNode value, String type, String hint,
+                                        boolean blankIsNoValue, Function<String, T> convert,
+                                        Function<T, JsonNode> converted) {
+            if (value.isContainer()) {
+                mismatch(path, property, type, containerName(value));
+                return null;
+            }
+            String text = JsonNodes.asText(value).trim();
+            T result = convert.apply(text);
+            boolean noValue = blankIsNoValue && text.isEmpty();
+            record(new Violation(path, "expected type: " + type + ", found: String" + hint, false),
+                    result != null || noValue);
+            if (result == null) {
+                return noValue ? null : value;
+            }
+            return converted.apply(result);
         }
 
         @Override
@@ -588,23 +612,14 @@ final class CfnPropertyTypes {
             if (!followSesHandlerSemantics) {
                 return super.readNumber(path, property, value, shape);
             }
-            if (value.isContainer()) {
-                mismatch(path, property, "Number", containerName(value));
-                return null;
-            }
-            String text = JsonNodes.asText(value).trim();
-            Double number = decimal(text);
-            record(new Violation(path, "expected type: Number, found: String", false),
-                    number != null || text.isEmpty());
-            if (number == null) {
-                return text.isEmpty() ? null : value;
-            }
-            if (shape.minimum() != null && number < shape.minimum().doubleValue()) {
-                record(new Violation(path, keyword("minimum"), true).onlyGrouped(), true);
-            } else if (shape.maximum() != null && number > shape.maximum().doubleValue()) {
-                record(new Violation(path, keyword("maximum"), true).onlyGrouped(), true);
-            }
-            return DoubleNode.valueOf(number);
+            return readScalar(path, property, value, "Number", "", true, HandlerReader::decimal, number -> {
+                if (shape.minimum() != null && number < shape.minimum().doubleValue()) {
+                    record(new Violation(path, keyword("minimum"), true).onlyGrouped(), true);
+                } else if (shape.maximum() != null && number > shape.maximum().doubleValue()) {
+                    record(new Violation(path, keyword("maximum"), true).onlyGrouped(), true);
+                }
+                return DoubleNode.valueOf(number);
+            });
         }
 
         /** The number {@code text} spells, or null for none, or for one a double cannot hold: 1e400. */
@@ -612,7 +627,8 @@ final class CfnPropertyTypes {
             try {
                 double number = new BigDecimal(text).doubleValue();
                 return Double.isFinite(number) ? number : null;
-            } catch (NumberFormatException notANumber) {
+            } catch (NumberFormatException expected) {
+                // Not a number: reported as the type violation.
                 return null;
             }
         }
