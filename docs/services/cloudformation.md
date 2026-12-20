@@ -239,7 +239,7 @@ cross-resource references.
 | S3 Vectors | `VectorBucket`, `Index` |
 | SQS | `Queue`, `QueuePolicy` (accepted; policy not enforced) |
 | SNS | `Topic`, `Subscription`, `TopicPolicy` |
-| SES | `ConfigurationSet` (Ref returns the set name; `Tags` and every option property are applied on create and updated in place, a dropped option goes back to its default and only the tag keys the stack declared are removed; `SuppressionOptions.ValidationOptions` is accepted and not stored), `ConfigurationSetEventDestination`, `EmailIdentity` (BYODKIM is not supported by this resource; Easy DKIM DNS attributes use the shared emulator signing zone `dkim.amazonses.com` rather than AWS's region- and identity-specific zone assignment), `ReceiptRule` (stored in an existing SES receipt rule set; Ref and RuleName return the rule name; management plane only, with no inbound mail delivery) |
+| SES | `ConfigurationSet` (Ref returns the set name; `Tags` and every option property are applied on create and updated in place, a dropped option goes back to its default and only the tag keys the stack declared are removed; `SuppressionOptions.ValidationOptions` and `TrackingOptions.MessageThreading` are accepted and not stored), `ConfigurationSetEventDestination`, `EmailIdentity` (BYODKIM is not supported by this resource; Easy DKIM DNS attributes use the shared emulator signing zone `dkim.amazonses.com` rather than AWS's region- and identity-specific zone assignment), `ReceiptRule` (stored in an existing SES receipt rule set; Ref and RuleName return the rule name; management plane only, with no inbound mail delivery) |
 | DynamoDB | `Table` (`ResourcePolicy` applied on create and update, and detached when an update removes it; the DynamoDB Local backend refuses a declared one. `TimeToLiveSpecification` applied on create and update; to rename an enabled TTL attribute, disable TTL in one update and enable the new attribute in a later one. `KinesisStreamSpecification` applied on create and update; with the DynamoDB Local backend, `StreamArn` is checked as on AWS but nothing is forwarded. `SSESpecification` applied on create, not on update; the DynamoDB Local backend keeps no encryption setting), `GlobalTable` (`SSESpecification` applied on create, not on update, with the AWS managed key; a replica's own `SSESpecification` is not read) |
 | Lambda | `Function` (Zip via S3/inline `ZipFile`, Image, and the `hot-reload` bind-mount bucket), `LayerVersion`, `EventSourceMapping` (SQS, Kinesis, DynamoDB Streams; `ParallelizationFactor` and `TumblingWindowInSeconds` are ignored), `Version`, `Alias` (also what SAM's `AutoPublishAlias` expands into), `Permission`, `CodeSigningConfig`, `EventInvokeConfig` (also what a SAM function's `EventInvokeConfig` expands into), `MicrovmImage`, `NetworkConnector`, `Url`, `WebFunction` (control plane only; the endpoint domain does not serve requests yet), `WebFunctionEndpoint`, `WebFunctionRevision` (every property is createOnly, so a change mints a new revision). Inline `ZipFile` packages include the `cfn-response` (Node.js) / `cfnresponse` (Python) module AWS injects for that code path, so Solutions-style custom-resource handlers work. |
 | Signer | `SigningProfile` (identifiers only; Floci has no Signer API) |
@@ -869,7 +869,7 @@ backend. EFS uses a local named volume rather than a real NFS data plane.
 ## Resource model validation
 
 For `AWS::CloudWatch::OTelEnrichment`, `AWS::CloudWatch::ResourceMetricsConfiguration`,
-`AWS::ObservabilityAdmin::TelemetryEnrichment`, `AWS::Events::Connection`,
+`AWS::ObservabilityAdmin::TelemetryEnrichment`, `AWS::Events::Connection`, `AWS::SES::ConfigurationSet`,
 `AWS::SES::ConfigurationSetEventDestination` and the EMR, EMR on EKS and EMR Serverless types, the
 resource schema's model validation runs before anything is created or changed, as the resource
 handler's does on AWS, and fails with `InvalidRequest`. It checks the members the schema requires,
@@ -880,6 +880,15 @@ its items are the same, in the schema validator's words:
 intrinsic functions are resolved. Several violations are counted where their paths meet, a list's
 own ahead of its items'. `AWS::ECS::TaskDefinition` checks no list constraint, as described
 [above](#ecs-task-definitions).
+
+`AWS::SES::ConfigurationSet` follows its own handler where that differs. A number's range, a string's
+listed values and each string of a list are checked too, and when every value has its type an unknown
+property fails alone: `Model validation failed (#: extraneous key [Bogus] is not permitted)`. Blank text is no value for a
+number or a boolean, a fraction of a second is dropped from `MaxDeliverySeconds`, and a lone value
+stands for an object of one property (`DashboardOptions: DISABLED`, `SendingOptions: false`). Declared
+empty, `SendingOptions` turns sending off, `ReputationOptions` turns reputation metrics off and
+`SuppressionOptions` leaves the account's suppression list in charge. Of a tag key given twice the last
+value stays, and a key starting with `aws:` is refused before anything else is checked.
 
 ## Account-Aware Provisioning
 

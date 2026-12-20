@@ -383,9 +383,75 @@ class CloudFormationSesConfigurationSetIntegrationTest {
                 .body("ReputationOptions.ReputationMetricsEnabled", equalTo(true));
     }
 
-    /** A CDK app tagging its stack with {@code Tags.of(...)}, plus a suppression setting Floci does not emulate. */
+    /** Each reason as measured on CloudFormation (eu-west-1, 2026-11-29 and 2026-12-20), without the handler's wrapper. */
     @Test
-    void unmodelledSuppressionValidationOptionsAreAcceptedAndNotStored() {
+    void aTemplateTheHandlerRefusesFailsInItsWordsAndChangesNothing() {
+        String setName = stackName + "-refused";
+        cfn.createStack(request -> request.stackName(stackName).templateBody(optionsTemplate(setName)));
+        CfnStackWaits.awaitStatus(cfn, stackName, "CREATE_COMPLETE");
+
+        Map<String, String> refused = Map.of(
+                "\"DeliveryOptions\": {\"Bogus\": \"x\", \"MaxDeliverySeconds\": true}", """
+                        Model validation failed (#/DeliveryOptions: extraneous key [Bogus] is not permitted
+                        #/DeliveryOptions/MaxDeliverySeconds: expected type: Number, found: String)""",
+                "\"DeliveryOptions\": {\"TlsPolicy\": \"BOGUS\", \"MaxDeliverySeconds\": 299}", """
+                        Model validation failed (#/DeliveryOptions: 2 schema violations found)
+                        #/DeliveryOptions/MaxDeliverySeconds: failed validation constraint for keyword [minimum] \
+                        (#/DeliveryOptions/MaxDeliverySeconds)
+                        #/DeliveryOptions/TlsPolicy: failed validation constraint for keyword [pattern] \
+                        (#/DeliveryOptions/TlsPolicy)""",
+                "\"Tags\": [{\"Key\": \"Aws:x\", \"Value\": \"x\"}]",
+                "aws: prefixed tag key names are not allowed for external use.");
+        refused.forEach((properties, reason) -> {
+            cfn.updateStack(request -> request.stackName(stackName)
+                    .templateBody(setTemplate(setName, ", " + properties)));
+            CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
+
+            assertEquals(reason, CfnStackWaits.failedResourceReason(stackName));
+            getConfigurationSet(setName)
+                    .body("SendingOptions.SendingEnabled", equalTo(false))
+                    .body("DeliveryOptions.MaxDeliverySeconds", equalTo(600));
+        });
+    }
+
+    @Test
+    void emptyOptionsAFractionAndARepeatedTagKeyAreTakenAsTheHandlerTakesThem() {
+        String setName = stackName + "-read";
+        cfn.createStack(request -> request.stackName(stackName).templateBody(setTemplate(setName, """
+                , "SendingOptions": {}, "ReputationOptions": {}, "SuppressionOptions": {},
+                "DeliveryOptions": {"MaxDeliverySeconds": "450.5"}, "VdmOptions": {"DashboardOptions": "DISABLED"},
+                "Tags": [{"Key": "team", "Value": "first"}, {"Key": "team", "Value": "last"}]
+                """)));
+        CfnStackWaits.awaitStatus(cfn, stackName, "CREATE_COMPLETE");
+
+        getConfigurationSet(setName)
+                .body("SendingOptions.SendingEnabled", equalTo(false))
+                .body("ReputationOptions.ReputationMetricsEnabled", equalTo(false))
+                .body("SuppressionOptions", nullValue())
+                .body("DeliveryOptions.MaxDeliverySeconds", equalTo(450))
+                .body("VdmOptions.DashboardOptions.EngagementMetrics", equalTo("DISABLED"));
+        listTags(setName).body("Tags", equalTo(List.of(Map.of("Key", "team", "Value", "last"))));
+    }
+
+    @Test
+    void anUpdateOfASetDeletedOutsideTheStackFailsAndRollsBack() {
+        String setName = stackName + "-gone";
+        cfn.createStack(request -> request.stackName(stackName).templateBody(optionsTemplate(setName)));
+        CfnStackWaits.awaitStatus(cfn, stackName, "CREATE_COMPLETE");
+        given().header("Authorization", SES_AUTH).delete("/v2/email/configuration-sets/" + setName)
+                .then().statusCode(200);
+
+        cfn.updateStack(request -> request.stackName(stackName).templateBody(namedTemplate(setName)));
+        CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
+
+        assertEquals("Resource of type 'AWS::SES::ConfigurationSet' with identifier '" + setName + "' was not found.",
+                CfnStackWaits.failedResourceReason(stackName));
+        assertNull(configurationSets.find(setName, "us-east-1").orElse(null));
+    }
+
+    /** A CDK app tagging its stack with {@code Tags.of(...)}, plus the settings Floci does not emulate. */
+    @Test
+    void unmodelledOptionsAreAcceptedAndNotStored() {
         String setName = stackName + "-validation";
         String template = """
                 {
@@ -395,6 +461,7 @@ class CloudFormationSesConfigurationSetIntegrationTest {
                       "Properties": {
                         "Name": "%s",
                         "Tags": [{"Key": "app", "Value": "cdk"}],
+                        "TrackingOptions": {"MessageThreading": {"Status": "DISABLED"}},
                         "SuppressionOptions": {
                           "SuppressedReasons": ["BOUNCE", "COMPLAINT"],
                           "ValidationOptions": {
@@ -414,7 +481,8 @@ class CloudFormationSesConfigurationSetIntegrationTest {
 
         getConfigurationSet(setName)
                 .body("SuppressionOptions.SuppressedReasons", containsInAnyOrder("BOUNCE", "COMPLAINT"))
-                .body("SuppressionOptions.ValidationOptions", nullValue());
+                .body("SuppressionOptions.ValidationOptions", nullValue())
+                .body("TrackingOptions", nullValue());
         listTags(setName).body("Tags", containsInAnyOrder(Map.of("Key", "app", "Value", "cdk")));
     }
 
@@ -444,13 +512,17 @@ class CloudFormationSesConfigurationSetIntegrationTest {
     }
 
     private String namedTemplate(String setName) {
+        return setTemplate(setName, "");
+    }
+
+    private String setTemplate(String setName, String otherProperties) {
         return """
                 {
                   "Resources": {
-                    "ConfigurationSet": {"Type": "AWS::SES::ConfigurationSet", "Properties": {"Name": "%s"}}
+                    "ConfigurationSet": {"Type": "AWS::SES::ConfigurationSet", "Properties": {"Name": "%s"%s}}
                   }
                 }
-                """.formatted(setName);
+                """.formatted(setName, otherProperties);
     }
 
     private ValidatableResponse getConfigurationSet(String setName) {

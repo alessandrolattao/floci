@@ -578,6 +578,58 @@ class CfnPropertyTypesTest {
                 .map(Arguments::of);
     }
 
+    /** One model read as the configuration set's handler reads it, and as every other type's does. */
+    static Stream<Arguments> valuesOnlyAConfigurationSetReadsItsOwnWay() {
+        return Stream.of(
+                Arguments.of("{\"Delay\":299}", "{\"Delay\":299}",
+                        "#/Delay: failed validation constraint for keyword [minimum])"),
+                Arguments.of("{\"Delay\":\"soon\"}", "{\"Delay\":\"soon\"}",
+                        "#/Delay: expected type: Number, found: String)"),
+                Arguments.of("{\"Names\":[\"A\",\"b\"]}", "{\"Names\":[\"A\",\"b\"]}",
+                        "#/Names/1: failed validation constraint for keyword [pattern])"),
+                Arguments.of("{\"Paused\":\"\"}", "#/Paused: expected type: Boolean, found: String)", "{}"),
+                Arguments.of("{\"Config\":\"A\"}", "#/Config: expected type: JSONObject, found: String)",
+                        "{\"Config\":{\"Name\":\"A\"}}"),
+                Arguments.of("{\"Other\":1,\"Config\":{\"Name\":\"b\"}}",
+                        "#/Config/Name: failed validation constraint for keyword [pattern]\n"
+                                + "#: extraneous key [Other] is not permitted)",
+                        "#: extraneous key [Other] is not permitted)"),
+                Arguments.of("{\"Other\":1,\"Paused\":\"maybe\"}",
+                        "#/Paused: expected type: Boolean, found: String\n"
+                                + "#: extraneous key [Other] is not permitted)",
+                        "#: extraneous key [Other] is not permitted\n"
+                                + "#/Paused: #: only 0 subschema matches out of 2\n"
+                                + "#/Paused: expected type: Boolean, found: String\n"
+                                + "#/Paused: failed validation constraint for keyword [pattern])"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("valuesOnlyAConfigurationSetReadsItsOwnWay")
+    void handlerReaderKeepsAConfigurationSetsRulesToItsType(String properties, String anyOther, String set) {
+        RequestShapeModel model = model("""
+                {"operations":{"AWS::Test::Thing":"Root","AWS::SES::ConfigurationSet":"Root"},"shapes":{
+                  "Root":{"type":"structure","members":{"Delay":"Delay","Paused":"Paused","Names":"Names",
+                    "Config":"Config"}},
+                  "Delay":{"type":"double","minimum":300,"maximum":500},
+                  "Paused":{"type":"boolean","pattern":"true|false"},
+                  "Names":{"type":"list","member":"Name"},
+                  "Config":{"type":"structure","members":{"Name":"Name"}},
+                  "Name":{"type":"string","pattern":"^[A-Z]+$"}}}
+                """);
+
+        assertEquals(anyOther, outcome(model, "AWS::Test::Thing", properties));
+        assertEquals(set, outcome(model, "AWS::SES::ConfigurationSet", properties));
+    }
+
+    /** What the reader returns, or the violations it fails with. */
+    private static String outcome(RequestShapeModel model, String resourceType, String properties) {
+        try {
+            return new CfnPropertyTypes.HandlerReader(engine(), model).read(resourceType, json(properties)).toString();
+        } catch (AwsException refused) {
+            return refused.getMessage().replace("Model validation failed (", "");
+        }
+    }
+
     @Test
     void handlerReaderLeavesMapEntriesAndFreeFormValuesAlone() {
         JsonNode read = new CfnPropertyTypes.HandlerReader(engine(), MODEL).read("AWS::Test::Thing",

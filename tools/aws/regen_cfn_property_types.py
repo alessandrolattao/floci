@@ -19,8 +19,9 @@ The output has the request shapes' layout, so `RequestShapeModel` reads it: `ope
 resource type's properties shape, and `shapes` holds a `structure` for an object with properties
 (with `required` when the schema requires some of them), a `list`, a `map` for an object keyed by pattern, `string`, `integer`, `boolean` or `double`, and
 `json` for anything else (a free-form object, a value of several types), which is not checked. A
-`string` keeps the schema's `minLength`, `maxLength` and `pattern`, and a `list` its `minItems`,
-`maxItems` and `uniqueItems`, which the resource handler's model validation checks.
+`string` keeps the schema's `minLength`, `maxLength` and `pattern`, and its `enum` for the types in
+`ENUM_TYPES`, a `boolean` its `pattern`, a `double` its `minimum` and `maximum`, and a `list` its
+`minItems`, `maxItems` and `uniqueItems`, which the resource handler's model validation checks.
 
 The archive is live rather than a pinned dependency and keeps no older copy, so, as with
 `regen_iam_authorized_actions.py`:
@@ -61,7 +62,11 @@ RESOURCE_TYPES = ["AWS::AutoScaling::LaunchConfiguration", "AWS::CloudWatch::OTe
                   "AWS::EMRContainers::VirtualCluster", "AWS::EMRServerless::Application",
                   "AWS::Events::Connection", "AWS::Events::Rule", "AWS::EventsV2::ResourcePolicy",
                   "AWS::Lambda::Function", "AWS::Lambda::LayerVersion",
-                  "AWS::ObservabilityAdmin::TelemetryEnrichment", "AWS::SES::ConfigurationSetEventDestination"]
+                  "AWS::ObservabilityAdmin::TelemetryEnrichment", "AWS::SES::ConfigurationSet",
+                  "AWS::SES::ConfigurationSetEventDestination"]
+
+# The types whose string shapes keep the schema's `enum`: the ones whose handler CfnPropertyTypes checks it for.
+ENUM_TYPES = {"AWS::SES::ConfigurationSet"}
 
 # The shared shape each unconstrained scalar body is written as, inline; a definition keeps its own name.
 SCALAR_SHAPES = {"string": "String", "integer": "Integer", "boolean": "Boolean", "double": "Double", "json": "Json"}
@@ -97,13 +102,27 @@ LIST_ANCHORS = {
     ("AWS::CloudWatch::OTelEnrichment", "ExcludeFilters"): {"maxItems": 100, "uniqueItems": True},
     ("AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector", "MetricNames"): {
         "maxItems": 100, "uniqueItems": True},
+    ("AWS::SES::ConfigurationSet", "Tags"): {"minItems": 0, "maxItems": 50},
 }
 LIST_CONSTRAINTS = ("minItems", "maxItems", "uniqueItems")
+SCALAR_CONSTRAINTS = {"string": ("minLength", "maxLength", "pattern"), "boolean": ("pattern",),
+                      "number": ("minimum", "maximum")}
+
+# Scalar constraints the provisioners rely on, each measured on CloudFormation: (shape, member) -> the scalar's shape.
+SCALAR_ANCHORS = {
+    ("AWS::SES::ConfigurationSet/DeliveryOptions", "MaxDeliverySeconds"): {
+        "type": "double", "minimum": 300, "maximum": 50400},
+    ("AWS::SES::ConfigurationSet/SendingOptions", "SendingEnabled"): {"type": "boolean", "pattern": "true|false"},
+    ("AWS::SES::ConfigurationSet/ReputationOptions", "ReputationMetricsEnabled"): {
+        "type": "boolean", "pattern": "true|false"},
+    ("AWS::SES::ConfigurationSet/MessageThreading", "Status"): {"type": "string", "enum": ["ENABLED", "DISABLED"]},
+}
 
 # Required members the provisioners rely on, measured the same way: shape -> its required members.
 REQUIRED_ANCHORS = {
     "AWS::ECS::TaskDefinition/ContainerDefinition": ["Name", "Image"],
     "AWS::ECS::TaskDefinition/Tmpfs": ["Size"],
+    "AWS::SES::ConfigurationSet/Tag": ["Key", "Value"],
     "AWS::SES::ConfigurationSetEventDestination": ["ConfigurationSetName", "EventDestination"],
     "AWS::SES::ConfigurationSetEventDestination/EventDestination": ["MatchingEventTypes"],
     "AWS::SES::ConfigurationSetEventDestination/SnsDestination": ["TopicARN"],
@@ -203,10 +222,11 @@ def body_of(schema: dict, resource_type: str, name: str, node: dict, shapes: dic
                 body[constraint] = node[constraint]
         return body
     body = {"type": SCHEMA_SCALARS.get(kind, "json")}
-    if kind == "string":
-        for constraint in ("minLength", "maxLength", "pattern"):
-            if constraint in node:
-                body[constraint] = node[constraint]
+    for constraint in SCALAR_CONSTRAINTS.get(kind, ()):
+        if constraint in node:
+            body[constraint] = node[constraint]
+    if kind == "string" and resource_type in ENUM_TYPES and "enum" in node:
+        body["enum"] = list(node["enum"])
     return body
 
 
@@ -251,6 +271,10 @@ def validate(document: dict) -> list[str]:
         constraints = {key: actual[key] for key in LIST_CONSTRAINTS if key in actual}
         if actual.get("type") != "list" or constraints != expected:
             problems.append(f"expected {shape}.{member} to be a list with {expected}, not {target} {actual}")
+    for (shape, member), expected in SCALAR_ANCHORS.items():
+        actual = shapes.get(shapes.get(shape, {}).get("members", {}).get(member), {})
+        if actual != expected:
+            problems.append(f"expected {shape}.{member} to be {expected}, not {actual}")
     for shape, required in REQUIRED_ANCHORS.items():
         actual = shapes.get(shape, {}).get("required", [])
         if actual != required:

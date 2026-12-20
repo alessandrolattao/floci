@@ -275,7 +275,7 @@ public class EmrStudioCfnProvisioner implements CfnResourceProvisioner {
             return lookup.get();
         } catch (AwsException e) {
             if ("InvalidRequestException".equals(e.getErrorCode())) {
-                throw notFound(type, id);
+                throw CfnExceptions.notFound(type, id);
             }
             throw e;
         }
@@ -339,11 +339,6 @@ public class EmrStudioCfnProvisioner implements CfnResourceProvisioner {
     private static Identity identity(String physicalId) {
         String[] parts = physicalId.split("\\|", 3);
         return new Identity(parts[1], null, parts[2]);
-    }
-
-    private static AwsException notFound(String type, String id) {
-        return new AwsException("NotFound", "Resource of type '" + type + "' with identifier '" + id
-                + "' was not found.", 404);
     }
 
     private static boolean changed(PropertyChanges changes, String name) {

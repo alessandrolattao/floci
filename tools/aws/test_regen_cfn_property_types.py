@@ -21,7 +21,10 @@ SCHEMA = {
             "Children": {"type": "array", "items": {"$ref": "#/definitions/Target"}},
         }},
         "Retry": {"type": "object", "properties": {
-            "Attempts": {"type": "integer"}, "Enabled": {"type": "boolean"}, "Ratio": {"type": "number"}}},
+            "Attempts": {"type": "integer"}, "Enabled": {"type": "boolean"}, "Ratio": {"type": "number"},
+            "Delay": {"type": "number", "minimum": 1, "maximum": 9.5},
+            "Paused": {"type": "boolean", "pattern": "true|false"},
+            "Mode": {"type": "string", "enum": ["ON", "OFF"]}}},
     },
     "properties": {
         "Name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z]+$"},
@@ -61,11 +64,24 @@ def test_each_schema_type_becomes_a_shape(monkeypatch):
     assert shapes["AWS::Test::Thing/Target.Headers"] == {"type": "map", "value": "String"}
     assert shapes["AWS::Test::Thing/Target.Children"] == {"type": "list", "member": "AWS::Test::Thing/Target"}
     assert shapes["AWS::Test::Thing/Retry"] == {"type": "structure", "members": {
-        "Attempts": "Integer", "Enabled": "Boolean", "Ratio": "Double"}}
+        "Attempts": "Integer", "Enabled": "Boolean", "Ratio": "Double", "Delay": "AWS::Test::Thing/Retry.Delay",
+        "Paused": "AWS::Test::Thing/Retry.Paused", "Mode": "String"}}
+    assert shapes["AWS::Test::Thing/Retry.Delay"] == {"type": "double", "minimum": 1, "maximum": 9.5}
+    assert shapes["AWS::Test::Thing/Retry.Paused"] == {"type": "boolean", "pattern": "true|false"}
     assert shapes["AWS::Test::Thing.Tags[]"] == {"type": "structure", "members": {"Key": "String"}}
     for name, kind in [("String", "string"), ("Integer", "integer"), ("Boolean", "boolean"), ("Double", "double"),
                        ("Json", "json")]:
         assert shapes[name] == {"type": kind}
+
+
+def test_only_the_types_whose_handler_checks_it_keep_an_enum(monkeypatch):
+    monkeypatch.setattr(r, "RESOURCE_TYPES", ["AWS::Test::Thing"])
+    monkeypatch.setattr(r, "ENUM_TYPES", {"AWS::Test::Thing"})
+
+    shapes = r.build({"AWS::Test::Thing": SCHEMA}, "schemas test")["shapes"]
+
+    assert shapes["AWS::Test::Thing/Retry"]["members"]["Mode"] == "AWS::Test::Thing/Retry.Mode"
+    assert shapes["AWS::Test::Thing/Retry.Mode"] == {"type": "string", "enum": ["ON", "OFF"]}
 
 
 def test_the_vendored_file_is_well_formed():
@@ -97,6 +113,7 @@ def test_validate_names_a_missing_shape_and_a_broken_anchor():
     doc["shapes"]["AWS::Events::Rule/Target"]["members"]["Gone"] = "AWS::Events::Rule/Gone"
     doc["shapes"]["AWS::ECS::TaskDefinition/Tmpfs"]["required"] = ["Size", "Absent"]
     del doc["shapes"]["AWS::CloudWatch::ResourceMetricsConfiguration.MetricSelections"]["maxItems"]
+    doc["shapes"]["AWS::SES::ConfigurationSet/DeliveryOptions.MaxDeliverySeconds"]["minimum"] = 301
 
     problems = r.validate(doc)
 
@@ -106,6 +123,7 @@ def test_validate_names_a_missing_shape_and_a_broken_anchor():
     assert any("AWS::ECS::TaskDefinition/Tmpfs to require ['Size']" in problem for problem in problems)
     assert any("AWS::CloudWatch::ResourceMetricsConfiguration.MetricSelections to be a list" in problem
                for problem in problems)
+    assert any("AWS::SES::ConfigurationSet/DeliveryOptions.MaxDeliverySeconds" in problem for problem in problems)
 
 
 def test_verify_reports_a_schema_aws_has_changed(tmp_path, monkeypatch):

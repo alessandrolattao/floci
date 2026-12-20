@@ -3,6 +3,7 @@ package io.floci.aws.core.common;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -23,11 +24,11 @@ public record RequestShapeModel(Map<String, String> operations, Map<String, Shap
 
     /**
      * One shape: its type, the shape of each structure member and the members it requires, or the
-     * list element or map value shape, and any string or list constraints the vendor retains.
+     * list element or map value shape, and any string, boolean, number or list constraints the vendor retains.
      */
     public record Shape(String type, Map<String, String> members, String element, List<String> required,
             Integer minLength, Integer maxLength, String pattern, Integer minItems, Integer maxItems,
-            boolean uniqueItems) {
+            boolean uniqueItems, BigDecimal minimum, BigDecimal maximum, List<String> allowedValues) {
     }
 
     /** The vendored resource {@code name}; {@code description} names it in a failure. */
@@ -46,6 +47,8 @@ public record RequestShapeModel(Map<String, String> operations, Map<String, Shap
             String element = node.hasNonNull("member") ? JsonNodes.asText(node.get("member")) : JsonNodes.asText(node.path("value"), null);
             List<String> required = new ArrayList<>();
             node.path("required").forEach(name -> required.add(JsonNodes.asText(name)));
+            List<String> allowedValues = new ArrayList<>();
+            node.path("enum").forEach(value -> allowedValues.add(JsonNodes.asText(value)));
             shapes.put(entry.getKey(), new Shape(JsonNodes.asText(node.path("type")), Collections.unmodifiableMap(members),
                     element, List.copyOf(required),
                     node.hasNonNull("minLength") ? JsonNodes.asInt(node.get("minLength"), 0) : null,
@@ -53,7 +56,10 @@ public record RequestShapeModel(Map<String, String> operations, Map<String, Shap
                     node.hasNonNull("pattern") ? JsonNodes.asText(node.get("pattern")) : null,
                     node.hasNonNull("minItems") ? JsonNodes.asInt(node.get("minItems"), 0) : null,
                     node.hasNonNull("maxItems") ? JsonNodes.asInt(node.get("maxItems"), 0) : null,
-                    JsonNodes.asBoolean(node.path("uniqueItems"), false)));
+                    JsonNodes.asBoolean(node.path("uniqueItems"), false),
+                    node.path("minimum").isNumber() ? node.get("minimum").decimalValue() : null,
+                    node.path("maximum").isNumber() ? node.get("maximum").decimalValue() : null,
+                    List.copyOf(allowedValues)));
         }
         return new RequestShapeModel(Map.copyOf(operations), Map.copyOf(shapes));
     }

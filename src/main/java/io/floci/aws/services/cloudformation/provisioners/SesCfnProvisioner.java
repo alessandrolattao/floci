@@ -26,7 +26,6 @@ import tools.jackson.databind.MapperFeature;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -47,9 +46,7 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
     private static final String UPDATE_SNAPSHOT_ATTR = "__FlociSesUpdateSnapshot";
     /** The configuration set tag keys the stack owns; the suffix makes a replacement revert restore it. */
     private static final String CONFIGURATION_SET_TAG_KEYS_ATTR = "__FlociSesConfigurationSetTagKeys";
-    private static final Set<String> CONFIGURATION_SET_PROPERTIES = Set.of("Name", "Tags", "TrackingOptions",
-            "DeliveryOptions", "ReputationOptions", "SendingOptions", "SuppressionOptions", "VdmOptions",
-            "ArchivingOptions");
+    private static final String RESERVED_TAG_KEY_PREFIX = "aws:";
     private static final Logger LOG = Logger.getLogger(SesCfnProvisioner.class);
     private static final ObjectMapper MAPPER = JacksonConfig.jsonMapperBuilder()
             // Jackson 2 found the parameter-names module on the classpath.
@@ -163,11 +160,9 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
         if (resolved != null && !resolved.isObject()) {
             throw invalid("Properties must be an object.");
         }
-        ConfigurationSetProperties desired = readConfigurationSetProperties(resolved, ctx);
+        refuseReservedTagKeys(resolved == null ? null : resolved.get("Tags"));
+        ConfigurationSetProperties desired = readConfigurationSetProperties(props, ctx);
         String explicitName = desired.name();
-        if (explicitName != null && explicitName.isBlank()) {
-            throw invalid("Name must not be empty.");
-        }
         boolean declaredReplacement = ctx.isUpdate()
                 && ctx.changes(CONFIGURATION_SET_TYPE, props).requiresReplacement();
         String name = declaredReplacement && explicitName == null
@@ -215,7 +210,8 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
     private void updateConfigurationSet(StackResource resource, String name, ConfigurationSetProperties desired,
                                         Set<String> dropped, ProvisionContext ctx) {
         String region = ctx.region();
-        ConfigurationSet current = configurationSets.get(name, region);
+        ConfigurationSet current = configurationSets.find(name, region)
+                .orElseThrow(() -> CfnExceptions.notFound(CONFIGURATION_SET_TYPE, name));
         ObjectNode priorOptions = MAPPER.createObjectNode();
         List<Runnable> optionWrites = new ArrayList<>();
 
@@ -412,156 +408,107 @@ public class SesCfnProvisioner implements CfnResourceProvisioner {
     }
 
     /**
-     * Reads the properties against the registry schema's shapes. The option values themselves
-     * (enums, ranges, a verified redirect domain, an existing dedicated IP pool) are checked by
-     * the SES service, as the CloudFormation handler leaves them to the API.
+     * Reads the properties as the resource handler does, which refuses what its schema does not allow. A verified
+     * redirect domain, an existing dedicated IP pool and the like are checked by the SES service, as the handler leaves
+     * them to the API.
      */
-    private ConfigurationSetProperties readConfigurationSetProperties(JsonNode resolved, ProvisionContext ctx) {
-        if (resolved == null) {
-            return new ConfigurationSetProperties(null, Set.of(), new LinkedHashMap<>(), null, null, null, null,
-                    null, null, null);
-        }
-        validateKeys(resolved, CONFIGURATION_SET_PROPERTIES, "Properties");
-        Set<String> declared = new HashSet<>();
-        resolved.propertyNames().forEach(field -> {
-            if (!resolved.get(field).isNull()) {
-                declared.add(field);
-            }
-        });
-        String name = optionalText(resolved, "Name");
+    private ConfigurationSetProperties readConfigurationSetProperties(JsonNode props, ProvisionContext ctx) {
+        JsonNode read = new CfnPropertyTypes.HandlerReader(ctx.engine()).read(CONFIGURATION_SET_TYPE, props);
+        String name = optionalText(read, "Name");
 
-        JsonNode trackingNode = child(resolved, "TrackingOptions", Set.of("CustomRedirectDomain", "HttpsPolicy"));
+        JsonNode trackingNode = read.path("TrackingOptions");
         TrackingOptions tracking = null;
-        if (trackingNode != null) {
+        if (trackingNode.has("CustomRedirectDomain") || trackingNode.has("HttpsPolicy")) {
             tracking = new TrackingOptions();
             tracking.setCustomRedirectDomain(optionalText(trackingNode, "CustomRedirectDomain"));
             tracking.setHttpsPolicy(optionalText(trackingNode, "HttpsPolicy"));
-            if (tracking.getCustomRedirectDomain() == null && tracking.getHttpsPolicy() == null) {
-                tracking = null;
-            }
         }
+        warnNotEmulated(trackingNode, "TrackingOptions", "MessageThreading", name);
 
-        JsonNode deliveryNode = child(resolved, "DeliveryOptions",
-                Set.of("TlsPolicy", "SendingPoolName", "MaxDeliverySeconds"));
+        JsonNode deliveryNode = read.path("DeliveryOptions");
         DeliveryOptions delivery = null;
-        if (deliveryNode != null) {
+        if (!deliveryNode.isEmpty()) {
             delivery = new DeliveryOptions();
             delivery.setTlsPolicy(optionalText(deliveryNode, "TlsPolicy"));
             delivery.setSendingPoolName(optionalText(deliveryNode, "SendingPoolName"));
-            delivery.setMaxDeliverySeconds(optionalWholeNumber(deliveryNode, "MaxDeliverySeconds"));
-            if (delivery.getTlsPolicy() == null && delivery.getSendingPoolName() == null
-                    && delivery.getMaxDeliverySeconds() == null) {
-                delivery = null;
-            }
+            // SES stores whole seconds, and the handler drops a fraction.
+            delivery.setMaxDeliverySeconds(deliveryNode.has("MaxDeliverySeconds")
+                    ? (long) deliveryNode.get("MaxDeliverySeconds").doubleValue() : null);
         }
 
-        JsonNode reputationNode = child(resolved, "ReputationOptions", Set.of("ReputationMetricsEnabled"));
-        Boolean reputation = reputationNode == null
-                ? null : ctx.resolveOptionalBoolean(reputationNode, "ReputationMetricsEnabled");
-        JsonNode sendingNode = child(resolved, "SendingOptions", Set.of("SendingEnabled"));
-        Boolean sending = sendingNode == null ? null : ctx.resolveOptionalBoolean(sendingNode, "SendingEnabled");
-
-        JsonNode suppressionNode = child(resolved, "SuppressionOptions",
-                Set.of("SuppressedReasons", "ValidationOptions"));
+        JsonNode suppressionNode = read.path("SuppressionOptions");
         List<String> suppressedReasons = null;
-        if (suppressionNode != null) {
-            suppressedReasons = optionalStringList(suppressionNode, "SuppressedReasons");
-            if (suppressedReasons == null) {
-                suppressedReasons = List.of();
-            }
-            JsonNode validation = suppressionNode.get("ValidationOptions");
-            if (validation != null && !validation.isNull()) {
-                if (!validation.isObject()) {
-                    throw invalid("ValidationOptions must be an object.");
-                }
-                LOG.warnv("SES configuration set {0}: SuppressionOptions.ValidationOptions is not emulated "
-                        + "and is ignored", name);
+        if (suppressionNode.has("SuppressedReasons")) {
+            suppressedReasons = new ArrayList<>();
+            for (JsonNode reason : suppressionNode.get("SuppressedReasons")) {
+                suppressedReasons.add(reason.stringValue(null));
             }
         }
+        warnNotEmulated(suppressionNode, "SuppressionOptions", "ValidationOptions", name);
 
-        JsonNode vdmNode = child(resolved, "VdmOptions", Set.of("DashboardOptions", "GuardianOptions"));
+        JsonNode vdmNode = read.path("VdmOptions");
         VdmOptions vdm = null;
-        if (vdmNode != null) {
-            JsonNode dashboardNode = child(vdmNode, "DashboardOptions", Set.of("EngagementMetrics"));
-            JsonNode guardianNode = child(vdmNode, "GuardianOptions", Set.of("OptimizedSharedDelivery"));
-            if (dashboardNode != null) {
+        if (!vdmNode.isEmpty()) {
+            vdm = new VdmOptions();
+            if (vdmNode.has("DashboardOptions")) {
                 DashboardOptions dashboard = new DashboardOptions();
-                dashboard.setEngagementMetrics(requiredText(dashboardNode.get("EngagementMetrics"),
-                        "DashboardOptions.EngagementMetrics"));
-                vdm = new VdmOptions();
+                dashboard.setEngagementMetrics(optionalText(vdmNode.get("DashboardOptions"), "EngagementMetrics"));
                 vdm.setDashboardOptions(dashboard);
             }
-            if (guardianNode != null) {
+            if (vdmNode.has("GuardianOptions")) {
                 GuardianOptions guardian = new GuardianOptions();
-                guardian.setOptimizedSharedDelivery(requiredText(guardianNode.get("OptimizedSharedDelivery"),
-                        "GuardianOptions.OptimizedSharedDelivery"));
-                vdm = vdm == null ? new VdmOptions() : vdm;
+                guardian.setOptimizedSharedDelivery(
+                        optionalText(vdmNode.get("GuardianOptions"), "OptimizedSharedDelivery"));
                 vdm.setGuardianOptions(guardian);
             }
         }
 
-        JsonNode archivingNode = child(resolved, "ArchivingOptions", Set.of("ArchiveArn"));
+        JsonNode archivingNode = read.path("ArchivingOptions");
         ArchivingOptions archiving = null;
-        if (archivingNode != null && optionalText(archivingNode, "ArchiveArn") != null) {
+        if (!archivingNode.isEmpty()) {
             archiving = new ArchivingOptions();
             archiving.setArchiveArn(optionalText(archivingNode, "ArchiveArn"));
         }
 
         Map<String, String> tags = new LinkedHashMap<>();
-        for (Tag tag : parseTags(resolved.get("Tags"))) {
-            tags.put(tag.key(), tag.value());
+        for (JsonNode tag : read.path("Tags")) {
+            tags.put(optionalText(tag, "Key"), optionalText(tag, "Value"));
         }
-        if (tags.size() > 50) {
-            throw invalid("Tags must have at most 50 items.");
-        }
-        return new ConfigurationSetProperties(name, declared, tags, tracking, delivery, reputation, sending,
-                suppressedReasons, vdm, archiving);
+        return new ConfigurationSetProperties(name, Set.copyOf(read.propertyNames()), tags, tracking, delivery,
+                enabled(read, "ReputationOptions", "ReputationMetricsEnabled"),
+                enabled(read, "SendingOptions", "SendingEnabled"), suppressedReasons, vdm, archiving);
     }
 
-    /** A nested object of an already-resolved node, or null when absent or null. */
-    private JsonNode child(JsonNode parent, String name, Set<String> allowed) {
-        JsonNode node = parent.get(name);
-        if (node == null || node.isNull()) {
-            return null;
-        }
-        if (!node.isObject()) {
-            throw invalid(name + " must be an object.");
-        }
-        validateKeys(node, allowed, name);
-        return node;
+    /** A switch of an option: null when the template leaves the option out, off when it declares the option empty. */
+    private static Boolean enabled(JsonNode read, String option, String member) {
+        return read.has(option) ? JsonNodes.asBoolean(read.get(option).path(member), false) : null;
     }
 
-    /** A schema number SES stores as a long: a JSON number or numeric string with no fraction. */
-    private Long optionalWholeNumber(JsonNode object, String name) {
-        JsonNode node = object.get(name);
-        if (node == null || node.isNull()) {
-            return null;
+    private static void warnNotEmulated(JsonNode options, String option, String member, String name) {
+        if (options.has(member)) {
+            LOG.warnv("SES configuration set {0}: {1}.{2} is not emulated and is ignored", name, option, member);
         }
-        try {
-            BigDecimal value = node.isNumber() ? node.decimalValue() : node.isString()
-                    ? new BigDecimal(node.stringValue(null).trim()) : null;
-            if (value != null) {
-                return value.longValueExact();
+    }
+
+    /**
+     * CloudFormation refuses a reserved tag key itself, before the handler validates anything. It reads the tags in
+     * order, up to the first that has no text for its key, which is left to the handler.
+     */
+    private static void refuseReservedTagKeys(JsonNode tags) {
+        if (tags == null || !tags.isArray()) {
+            return;
+        }
+        for (JsonNode tag : tags) {
+            JsonNode key = tag.path("Key");
+            if (!key.isValueNode()) {
+                return;
             }
-        } catch (NumberFormatException | ArithmeticException expected) {
-            // Not a whole number: reported as the same validation error below.
+            if (JsonNodes.asText(key).trim().regionMatches(true, 0, RESERVED_TAG_KEY_PREFIX, 0,
+                    RESERVED_TAG_KEY_PREFIX.length())) {
+                throw new AwsException("InvalidRequest",
+                        "aws: prefixed tag key names are not allowed for external use.", 400);
+            }
         }
-        throw invalid(name + " must be a whole number.");
-    }
-
-    private List<String> optionalStringList(JsonNode object, String name) {
-        JsonNode node = object.get(name);
-        if (node == null || node.isNull()) {
-            return null;
-        }
-        if (!node.isArray()) {
-            throw invalid(name + " must be an array.");
-        }
-        List<String> values = new ArrayList<>();
-        for (JsonNode item : node) {
-            values.add(text(item, name + " item"));
-        }
-        return values;
     }
 
     @Override
