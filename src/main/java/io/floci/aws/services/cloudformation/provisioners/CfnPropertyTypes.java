@@ -612,14 +612,16 @@ final class CfnPropertyTypes {
             if (!followSesHandlerSemantics) {
                 return super.readNumber(path, property, value, shape);
             }
-            return readScalar(path, property, value, "Number", "", true, HandlerReader::decimal, number -> {
-                if (shape.minimum() != null && number < shape.minimum().doubleValue()) {
+            JsonNode read = readScalar(path, property, value, "Number", "", true, HandlerReader::decimal,
+                    DoubleNode::valueOf);
+            if (read instanceof DoubleNode number) {
+                if (shape.minimum() != null && number.doubleValue() < shape.minimum().doubleValue()) {
                     record(new Violation(path, keyword("minimum"), true).onlyGrouped(), true);
-                } else if (shape.maximum() != null && number > shape.maximum().doubleValue()) {
+                } else if (shape.maximum() != null && number.doubleValue() > shape.maximum().doubleValue()) {
                     record(new Violation(path, keyword("maximum"), true).onlyGrouped(), true);
                 }
-                return DoubleNode.valueOf(number);
-            });
+            }
+            return read;
         }
 
         /** The number {@code text} spells, or null for none, or for one a double cannot hold: 1e400. */
